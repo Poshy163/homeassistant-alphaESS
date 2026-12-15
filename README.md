@@ -3,9 +3,17 @@
 ![hacs_badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg?style=for-the-badge)
 
 
-Monitor your energy generation, storage, usage data and electric vehicle using the official Open API from Alpha ESS
+Monitor solar generation, battery storage, grid usage and EV charging in Home Assistant using the AlphaESS OpenAPI.
 
-Requires **Home Assistant 2026.11.0 or newer**.
+**Version 0.11.6** requires **Home Assistant 2026.11.0 or newer**. The setup instructions below use Home Assistant 2026.12.
+
+## Upgrading to 0.11.6
+
+- Keep your existing Alpha ESS entry. The default entity ID format is unchanged. [Home Assistant naming](#integration-options) is optional.
+- [Startup now happens in stages](#startup-and-availability). Power and energy can appear before schedules, local diagnostics and EV chargers.
+- Review the [new read-only entities](#new-read-only-entities) and set the [inverter time zone](#inverter-settings) for any site outside Home Assistant's time zone.
+- Daily energy resets begin with the next site day. [Existing statistics stay in place](#currency-and-daily-history-sensors).
+- The local **Register Key** sensor has been retired. Remove any dashboard cards or automations that referenced it. See [Local Inverter Support](#local-inverter-support).
 
 ## AlphaESS OpenAPI
 
@@ -15,6 +23,8 @@ The integration uses the AlphaESS Open API at [https://open.alphaess.com/](https
 2. Once registered and logged in, follow the instructions in your inverter's manual to find its SN and check code. See an example [here](https://imgur.com/a/Xm5t1s0).
 3. Add your inverter to the developer portal using its SN and check code.
 4. Home Assistant asks for the AppID and AppSecret the developer portal shows for your account.
+
+Keep the AppSecret, check code and verification code private. Home Assistant masks the AppSecret when you enter it. Keep **Verify SSL Certificate** enabled and protect access to your configuration and backups.
 
 If registering a system does not work, see [Issues with registering systems to the AlphaESS OpenAPI](#issues-with-registering-systems-to-the-alphaess-openapi).
 
@@ -33,7 +43,7 @@ The integration is in the default catalog of the Marketplace, which is built int
    [![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=alphaess)
 4. Enter the AppID and AppSecret from the AlphaESS OpenAPI developer portal.
 
-A first install can be set up straight away. Updates appear under **Settings > Updates**; after installing one, a repair offers to restart Home Assistant. An installation made through HACS before Home Assistant 2026.11 is taken over by the Marketplace on its first start, so there is nothing to reinstall.
+A first install can be set up straight away. Updates appear under **Settings > Updates**. After installing one, follow the restart prompt. Marketplace takes over installations made through HACS before Home Assistant 2026.11 on its first start, so there is nothing to reinstall.
 
 ### Manual installation
 
@@ -49,34 +59,70 @@ Each system bound to your developer account when you set up the integration gets
 
 ### Integration options
 
-Select **Configure** (the cog) on the AlphaESS entry. Saving reloads the integration.
+Select **Configure** (the cog) on the Alpha ESS account entry. Saving reloads the integration. Apply or discard any pending schedule changes first.
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| Verify SSL Certificate | on | Verify the AlphaESS API's TLS certificate. |
-| Full poll interval (seconds) | 60 | How often everything is fetched: summary, energy, schedule and power. 10–3600. In alt polling mode this is the slow interval. |
-| Alt polling mode (split fast/slow) | off | Poll live power (SOC, PV, grid, battery, load) at the fast interval and everything else at the full interval. |
-| Fast poll interval (seconds) | 15 | The live power interval in alt polling mode. 10–300. |
+| Verify SSL Certificate | on | Keep this on to verify the AlphaESS cloud server's TLS certificate. |
+| Use Home Assistant entity ID format | off | Let Home Assistant use the device and translated entity name when it creates an ID. Existing registered IDs stay unchanged. |
+| Full poll interval (seconds) | 60 | Refresh all inverters, including summary, power, daily energy, schedules, chargers and configured local diagnostics. Accepts 10–3600. |
+| Alt polling mode (split fast/slow) | off | Rotate through the inverters, one per fast poll, for live power where supported, daily energy and known EV charger status. Full polls still refresh all systems. |
+| Fast poll interval (seconds) | 15 | Time between fast polls in split mode. Accepts 10–300. With multiple inverters, each one waits its turn. |
 | Assume scheduled charging and discharging are enabled when unknown | off | See [The enable flags are write-only](#the-enable-flags-are-write-only). |
+
+By default, a new entity gets an ID such as `sensor.<sn>_daily_pv_generation`, with the inverter serial in lower case. Turning on **Use Home Assistant entity ID format** also enables device-relative, translated names. Changing the option does not rename registered IDs or reset custom names. Check **Settings > Devices & services > Entities** for the exact ID to use in a dashboard or automation.
 
 ### Inverter settings
 
-Select the pencil (**Reconfigure**) on an inverter's row under the AlphaESS entry:
+Select the pencil (**Reconfigure**) on an inverter's row under the Alpha ESS entry.
 
-- **IP Address (optional)**: the local IP address of the inverter's dongle. See [Local Inverter Support](#local-inverter-support).
-- **Disable notifications on charge/discharge confirmation**: on by default. Turn it off to get a persistent notification for each duration button, schedule Apply or Discard, Reset and EV charger command, including the ones that fail. Failures are raised in Home Assistant either way.
+- **IP Address (optional)** connects to the inverter's dongle. See [Local Inverter Support](#local-inverter-support).
+- **Inverter time zone** sets the calendar day for this site's energy readings. Leave it blank to follow Home Assistant or enter an IANA time zone such as `Australia/Adelaide`. The integration follows daylight saving changes for the selected zone.
+- **Disable notifications on charge/discharge confirmation** is on by default. Turn it off to get a persistent notification for each duration button, schedule Apply or Discard, Reset and EV charger command, including the ones that fail. Failures are raised in Home Assistant either way.
 - **Battery controls** selects which battery settings Home Assistant can change on this inverter. See [Battery control profiles](#battery-control-profiles).
-- **Unbind inverter from account**: unbinds the system from your AlphaESS developer account and removes it from Home Assistant.
+- **Unbind inverter from account** removes the system from both your AlphaESS developer account and Home Assistant.
 
 ### Adding an inverter
 
-**Bind Inverter** on the AlphaESS entry adds a system to your developer account from Home Assistant. Enter its serial number (SN) and check code; AlphaESS sends a verification code to the email or phone registered for the system, and entering that code binds the system and reloads the integration.
+**Bind Inverter** on the Alpha ESS entry adds a system to your developer account from Home Assistant. Enter its serial number (SN) and check code. AlphaESS sends a verification code to the email or phone registered for the system. Entering that code binds the system and reloads the integration.
 
 ### Re-authentication
 
-If AlphaESS rejects the AppID and AppSecret, for example after the secret was regenerated in the developer portal, Home Assistant asks you to reauthenticate the AlphaESS entry with the new AppSecret.
+If AlphaESS rejects your credentials, Home Assistant asks you to reauthenticate. You can also rotate the AppSecret in advance using **Reconfigure** on the **account** entry. Both flows validate the new secret against the existing AppID and keep your inverter settings. To use a different AppID, add a separate Alpha ESS entry.
 
+## Startup and availability
 
+At startup and on reload, the integration reads the account's system list once. For a single inverter that supports live power, Home Assistant shows the first valid power reading while daily energy and summary data load in the background. On a shared account with exactly one configured local logger, the integration prioritises that inverter, then loads each remaining inverter in turn. Each publishes live power as soon as it is available. Connectivity and freshness indicators stay unavailable until a system responds or a read fails.
+
+If the first power reading is missing, the integration checks the other measurements before deciding whether setup can proceed. Shared accounts with no unique local logger and systems prioritising a Storion-S5 still load all measurements together. The Storion-S5 uses the latest available state-of-charge sample from the day's history because it lacks the live power endpoint.
+
+Schedule checks, charger discovery and local diagnostics run in the background. All stages share the same cloud rate limit.
+
+**Wait for the relevant control to become available before sending a command.** Battery and EV writes are blocked while startup is incomplete. Automations that run at Home Assistant startup should wait for their target entity instead of using a fixed delay. A charger or connector that first appears on a later poll is added automatically.
+
+Availability is tracked per inverter. A working system on the same account cannot make another system's missing power data look current. A failed power read can leave daily energy available. If an inverter repeatedly fails, the integration spaces out retries while continuing to poll the others. [Local diagnostics](#local-inverter-support) can still work during a cloud outage.
+
+## New read-only entities
+
+This release adds **19 read-only entity types** using data from existing polls. On a fully supported inverter, seven are enabled by default and nine are optional. Each detected EV charger adds three enabled binary sensors. To enable an optional entity, open **Settings > Devices & services > Entities**, filter for **Alpha ESS** and disabled entities, then open the entity's settings and enable it.
+
+| Entity | Default | What it reports |
+| --- | --- | --- |
+| Grid Import Power, Grid Export Power | Enabled | Power in each direction in W. A valid reading shows zero in the inactive direction. |
+| Battery Charging Power, Battery Discharging Power | Enabled | Power entering and leaving the battery in W. |
+| Battery Operating State | Enabled | Charging, discharging or idle, based on battery power. |
+| Inverter Cloud Connectivity | Enabled | Whether this inverter returned usable cloud measurements. |
+| Telemetry Stale | Enabled | A problem when power data is missing, the latest power read failed or the last successful reading is older than twice the full poll interval. |
+| Battery Charging, Battery Discharging | Optional | Separate on/off indicators for automations. |
+| Last Successful Power Update | Optional | When Home Assistant last obtained a usable power reading for this inverter. |
+| Configured Battery Control Profile | Optional | The local **Battery controls** selection. Only the AlphaESS app can confirm the actual working mode. |
+| Schedule Data Source | Optional | Periodic, legacy backup, legacy override or none. An inconclusive initial read leaves this unavailable. |
+| Schedule Cycle Type | Optional | Daily or weekly for a readable periodic schedule. |
+| Charge Period Count, Discharge Period Count | Optional | All periods in each committed periodic list, including those beyond the two editable slots. |
+| Pending Schedule Changes | Optional | Whether a local schedule draft awaits Apply or Discard. |
+| EV Connected, EV Charging, EV Charger Fault | Enabled per charger | Cable presence, active charging and fault status from that charger's reported state. See [EV charger controls](#ev-charger-controls). |
+
+The Storion-S5 omits the four directional power sensors, Battery Operating State and the two battery direction indicators. For other models, missing or stale power readings make the affected sensors unavailable. An unavailable reading should be treated separately from a measured zero.
 
 ## Charge and discharge schedules
 
@@ -194,15 +240,11 @@ them:
 Do not mix them on one inverter. A service write replaces the remote schedule,
 so a draft staged before it fails its next Apply as a conflict.
 
-New entities get the entity ID `<domain>.<serial in lower case>_<name>`; the EV
-charger's entities use the inverter's serial. An entity keeps the ID it was
-first registered with, so an existing install can differ: depending on when an
-entity was first added, its ID may also carry the device name and the device's
-area (`sensor.home_alpha_ess_energy_statistics_<serial>_...`,
-`sensor.alpha_ess_energy_statistics_<serial>_<serial>_...`). Check the entity
-list rather than assuming the short form. **Recreate entity IDs** on a device's
-page moves its entities to the short form; then update any automation, script
-or dashboard that used the old IDs.
+The examples below use the default serial-prefixed IDs. An existing entity may
+also have a device or area in its ID, especially if you opted into
+[Home Assistant naming](#integration-options). Look up each ID in the entity
+list before copying these examples. If you manually rename or recreate IDs,
+update any automations, scripts and dashboards that use them.
 
 | Purpose | Entity |
 | --- | --- |
@@ -352,12 +394,11 @@ an invented `0/0` pair on every write. Snapshots therefore drop both flags, and
 every write sends only values that came from the user or the last confirmed pair.
 
 **The switches are the record.** *Scheduled Charging* and *Scheduled
-Discharging* are the only place that answer can live, so a separate
-last-confirmed attribute is restored across restarts and handed back to the
-coordinator. The displayed switch can show a newer local draft without that
-draft becoming confirmed after a restart. Until both confirmed values are
-known, unrelated immediate writes are refused rather than borrowing a pending
-draft or guessing. Stage both switch choices and press Apply once to establish
+Discharging* store their confirmed values separately from any displayed draft.
+On restart, Home Assistant waits for a readable periodic schedule before
+restoring those values. An empty or legacy schedule discards the saved periodic
+flags. A pending draft never becomes confirmed through a restart. If either
+flag is unknown, stage both switch choices and press Apply once to establish
 the pair.
 
 When upgrading from v0.9.0, older saved switch values have no record of
@@ -431,24 +472,22 @@ on, and credentials, keys and addresses are redacted.
 
 #### Exporting the raw API responses
 
-The download carries the parsed entity view. When the question is what the
-API actually returned, call the `alphaess.export_raw_snapshot` action
-(Developer tools → Actions, or from a script with `response_variable`). It
-returns the last response the integration received from every OpenAPI
-endpoint it uses — `getEssList`, the summary/energy/power reads,
-`getTimeChargeBySn`, any legacy configuration reads, the EV charger
-reads, the local dongle read when an IP is configured — plus the request
-each answered, the parsed data, the schedule state and the coordinator's
-pacing. Nothing is requested from AlphaESS; it is what Home Assistant already
-holds, so it is safe to call as often as you like. A rejected call is
-recorded as its return code and a transport failure as the exception.
+The diagnostics download carries the parsed entity view. For a redacted
+copy of the underlying responses, call `alphaess.export_raw_snapshot` in
+**Developer tools > Actions** or use it from a script with
+`response_variable`. It uses data already held in Home Assistant and makes
+no new requests. The export includes the latest available account, summary,
+energy, power, schedule, EV and local dongle reads, plus parsed data, schedule
+state and request timing. A rejected call records its return code. A transport
+failure records the exception. For a startup issue, check whether the
+background reads have completed before interpreting a missing endpoint.
 
-Serial numbers are replaced by `inverter_1`, `ev_charger_1` and so on
-everywhere they appear, including inside response bodies and entity IDs, with
-the same numbering as the diagnostics download; credentials, register keys,
-wifi details and the local dongle serial are redacted by key. Bind and unbind
-calls never have their arguments retained. With one AlphaESS entry configured
-no field is needed; with more, pass `serial`, `config_entry_id` or
+The export replaces known serials with labels such as `inverter_1` and
+`ev_charger_1`. It redacts known credentials, register keys, Wi-Fi details
+and local dongle serials. Verification and binding codes are excluded from
+the request history. Review the export before sharing it, especially if
+AlphaESS has added fields or error messages. With one loaded Alpha ESS entry
+you can omit the target. Otherwise pass `serial`, `config_entry_id` or
 `device_id`.
 
 ```yaml
@@ -457,25 +496,20 @@ data: {}
 response_variable: snapshot
 ```
 
-For anything the download cannot show — what happened, in what order — turn on
-debug logging:
+For the order of reads, edits and writes, temporarily enable integration
+debug logging.
 
 ```yaml
 logger:
   default: warning
   logs:
     custom_components.alphaess: debug
-    alphaess: debug
 ```
 
-Every OpenAPI request and **its full response** is then written out, along with
-each staged field, each write and the enable pair sent with it, and a line
-whenever schedule capability changes and what decided it. That is the
-same information a hand-signed API request would give you, without signing one.
-Very large responses are capped rather than dropped. Requests carry no
-credentials — those live in the headers, which are not logged — but the log does
-contain your serial number, so trim it before posting if you would rather not
-share it.
+Debug logs can include serial numbers, schedule values and parts of API
+responses. The integration withholds binding codes and limits long responses.
+Turn debug logging off after reproducing the issue. Review logs separately
+from the redacted exports and remove private information before posting.
 
 ### AlphaESS API limitations
 
@@ -525,36 +559,40 @@ with the API's own return code, or has that explicitly-unknown outcome. Backup
 mode writes two separate stores, so a two-sided change there can partially
 land; that is reported as a partial-write error naming what already applied.
 
-### EV charger controls
+## EV charger controls
 
-A detected EV charger appears as a child device beneath its inverter/battery
-system in the integration page, named `EV Charger (SMILE-EVCT11)` when its model
-is known. Its controls, charging status, and current setting stay on the charger.
-Charger model and serial number remain available through its sensors. Home
-Assistant inherits the model subtitle and hardware information from the parent.
-Existing device and entity IDs, user names, areas, and disabled settings are
-preserved when upgrading. The charger follows its parent when it is disabled or
-removed.
+Each charger reported by AlphaESS with its own serial appears as a child
+device under the inverter. Each has its own model, serial, status, start and
+stop buttons, and readiness indicators. **EV Charger Count** on the primary
+charger reports the number discovered. A charger follows its parent when the
+parent is disabled or removed.
 
-The charger's entity IDs use the inverter's serial: `button.<sn>_start_charging`,
-`button.<sn>_stop_charging`, `number.<sn>_ev_charger_current_setting`,
-`sensor.<sn>_ev_charger_status` and so on, where `<sn>` is the inverter's
-serial in lower case.
+**The current limit is shared.** AlphaESS accepts a charger serial for
+start and stop commands, but its current-setting API takes only the inverter
+serial. Home Assistant therefore exposes one **EV Charger Current Setting**
+on the primary charger, adjustable from 6 to 32 A in 1 A steps. It cannot set
+different limits for individual chargers on the same inverter. Check your
+installation's permitted current before changing this setting.
 
-The integration exposes EV charger controls (start/stop and current setting) when
-an EV charger is detected. `Can Start Charging` and `Can Stop Charging` are
-advisory binary sensors based on the latest successful EV poll. Start and stop
-buttons remain available, and every requested command is sent to AlphaESS even if
-the cached status is old or already appears to match it. This lets the server make
-the authoritative decision; an API rejection is surfaced to Home Assistant
-instead of the command being skipped locally. Read-only charger status values
-continue to refresh even when charger control is unavailable for the account.
-The upstream charger-config endpoint can return multiple chargers, while the
-current Home Assistant entity model exposes the first one only. `EV Charger
-Count` and a one-time warning make that limitation explicit instead of silently
-discarding the list shape.
+With default naming, the primary charger keeps IDs such as
+`button.<sn>_start_charging`, `button.<sn>_stop_charging` and
+`number.<sn>_ev_charger_current_setting`. Here `<sn>` is the inverter
+serial in lower case. Additional chargers include their own serial in the
+ID. The integration tracks chargers by serial so a reordered API list does
+not redirect a button to a different charger.
 
-### Currency and daily history sensors
+**Can Start Charging** and **Can Stop Charging** are advisory. Once the
+inverter is online and the charger is discovered, the buttons send requests
+even when the status is missing or already appears to match. AlphaESS
+decides whether to accept the command. An account may have permission to
+read status without permission to control the charger.
+
+**EV Charging** is on while the charger reports charging. **EV Charger
+Fault** is on for a reported fault. **EV Connected** is unavailable while
+finishing or faulted because those states cannot establish cable presence.
+An absent or unrecognised status leaves all three indicators unavailable.
+
+## Currency and daily history sensors
 
 - Monetary sensors report an ISO 4217 currency code, which is what Home
   Assistant's monetary device class accepts. AlphaESS answers `moneyType` with
@@ -564,9 +602,7 @@ discarding the list shape.
   otherwise the most common is used. An unrecognised value falls back to the
   configured currency rather than being guessed at. The `Currency Code`
   diagnostic sensor reports the resolved code, not the raw value.
-- Diagnostic currency sensors are available for troubleshooting:
-  - `Currency Code`
-- Daily history energy breakdown sensors are exposed:
+- Daily energy readings and their source date are available as separate sensors.
   - `Daily PV Generation`
   - `Daily Grid Consumption`
   - `Daily Feed-in`
@@ -576,20 +612,59 @@ discarding the list shape.
   - `Daily EV Charging Energy`
   - `Daily Energy Date`
 
-### AlphaESS request limits
+### Site days and Recorder statistics
 
-The upstream API asks clients to leave at least 10 seconds between requests and
-can return `6053` when calls are too frequent. The integration serialises and
-spaces cloud reads and writes accordingly, including bind/unbind operations, and
-clamps fast polling to 10 seconds or slower.
+The integration requests the current date in the [inverter time zone](#inverter-settings).
+**Daily Energy Date** shows the date AlphaESS actually returned. If a reading
+arrives late, its source date determines the cycle. A missing or invalid date
+makes the seven daily energy totals and both derived solar readings unavailable.
 
-In practice the integration runs calls at 1-second spacing: live probing of
-the current server showed reads accepted at sub-second spacing without
-`6053`, and at the documented 10 seconds a two-inverter full poll took
-minutes — blocking Home Assistant startup and delaying app-side changes
-by up to five minutes. The documented pace remains the fallback: if the server ever
-answers `6053`, that call is retried once and the session drops back to
-10-second spacing permanently.
+When an account first loads after the upgrade, Home Assistant records a one-time
+cutoff. These nine totals begin publishing a `last_reset` timestamp when the
+source date reaches the next midnight at that inverter's site. This avoids
+counting the day's existing energy a second time during a midday upgrade.
+Reloading the integration keeps the cutoff. The integration leaves earlier
+Recorder history and statistics untouched.
+
+### Derived solar readings
+
+| Reading | Calculation using AlphaESS daily counters |
+| --- | --- |
+| Solar to Battery | Battery charge (`eCharge`) minus grid charge (`eGridCharge`) |
+| Solar to Load | PV generation (`epv`) minus feed-in (`eOutput`) |
+
+These are estimates. For example, the feed-in counter can include battery
+exports. A missing, non-numeric or negative input, or a component larger than
+the corresponding total, makes the derived reading **unavailable**. A valid
+difference of zero still reports zero. The source counters remain visible
+when available, so you can compare them for the same **Daily Energy Date**.
+The derived sensors use Home Assistant's `total` state class so a downward
+correction during the day does not start another cycle.
+
+## AlphaESS request limits
+
+The shortest configurable **poll interval** is 10 seconds. A poll can
+involve several requests. Each account sends one cloud request at a time.
+During setup, the first live power request can start 600 ms after account
+discovery started, allowing at least 250 ms after the discovery response.
+This applies once per account and only when those two requests are consecutive.
+Home Assistant still waits for a valid reading before completing setup.
+
+For routine polling, a different endpoint can start one second after the
+previous successful request started, with at least half a second after its
+response. For example, a 400 ms read leaves a 600 ms wait.
+Consecutive calls to the same endpoint, control operations and calls after
+a failure keep the full one-second wait after the response.
+
+If AlphaESS returns `6053` during polling, the integration retries once at
+the documented 10-second spacing and keeps that slower pace for the session.
+An HTTP 429 also switches the account to the slower pace. The coordinator
+respects `Retry-After` and does not replay the rejected HTTP request.
+Large accounts and rate limits can extend the time between updates. Cloud
+requests have a 15-second timeout. Integration diagnostics report the
+shortest observed read gaps and cumulative seconds of waiting saved.
+The `startup_power_timing` field shows discovery duration, actual spacing
+and the wait saved compared with routine polling on that startup.
 
 Staged Apply avoids the old burst of one full replacement per entity edit, but
 the server remains authoritative and may reject an Apply, duration button, or
@@ -602,24 +677,30 @@ Each inverter can be given the local IP address of its AlphaESS dongle, which
 Home Assistant must be able to reach (preferably on the same subnet). With an
 address set, the integration also reads the dongle directly:
 
-- diagnostic sensors for that inverter: local IP, WiFi, ethernet, 4G and cloud
-  connection status, connected SSID, software and hardware version, device
-  serial number and register key;
-- the software and hardware version on the inverter's device, with a link to
-  the dongle's web page;
-- when the cloud API cannot be reached, the local sensors keep updating while
-  the cloud sensors become unavailable.
+- Diagnostic sensors show the local IP, Wi-Fi, Ethernet, 4G and cloud
+  connection status, connected SSID, software and hardware versions and
+  device serial number.
+- The inverter device shows the dongle's software and hardware versions and
+  a link to its web page.
+- During cloud outages the integration continues to read reachable dongles.
+  Cloud measurements and remote controls become unavailable.
+
+The local connection uses HTTP on your network. Only configure a trusted
+dongle address. The integration reads status and device information in
+parallel, with a five-second timeout per request. The **Register Key**
+sensor is no longer published. An old registry entry may remain unavailable,
+and removing that entity does not erase values from existing backups or
+Recorder history.
 
 Ethernet and 4G status come from the dongle's live connection readings.
 If the dongle disables an interface in its network selector or supplies no reading for
 it, its status sensor is unavailable. The hardware and software versions on
 the local page identify the communications dongle.
 
-To set or change the address, for example after a DHCP change, select the
-pencil (**Reconfigure**) on the inverter's row under the AlphaESS entry and fill
-in **IP Address (optional)**. Clear the field, or enter `0`, to stop using it;
-the local sensors are then left unavailable and can be deleted from the entity
-list.
+To set or change the address, select the pencil (**Reconfigure**) on the
+inverter's row and fill in **IP Address (optional)**. Clear the field or
+enter `0` to stop local polling. Any old local entities become unavailable
+and can be removed from the entity list.
 
 
 ## Issues with registering systems to the AlphaESS OpenAPI
@@ -628,31 +709,41 @@ There have been a few issues registering systems to the AlphaESS OpenAPI. These 
 
 ### Issue: Unable to register system to AlphaESS OpenAPI (not receiving verification code)
 
-If you are unable to register your system to the AlphaESS OpenAPI because you are not receiving the verification code, you can try the following steps to resolve the issue:
-1. Access the current postman collection library for the AlphaESS OpenAPI [here](https://www.postman.com/poshy163/alphaess/collection/tsy43t1/alphaess-open-api?action=share&creator=11219653) (you will need to fork the collection)
-2. Click on the root of the list of API calls (it should be called AlphaESS Open API), then click on the variables tab and fill in your AppID, AppSecret, systemSN and CheckCode into the initial and current value fields.
-3. Click on the getVerificationCode GET API call followed by the send button to send the request. You should receive a verification code either in the response body or by email.
+First check the serial, check code and contact details registered with AlphaESS.
+Try [Bind Inverter](#adding-an-inverter) from Home Assistant. If you need to
+test the request separately, review the
+[AlphaESS Postman collection](https://www.postman.com/poshy163/alphaess/collection/tsy43t1/alphaess-open-api?action=share&creator=11219653)
+and run `getVerificationCode` in a private workspace. Keep AppID, AppSecret,
+systemSN and CheckCode in local-only values and out of shared collections,
+screenshots and request logs.
 
 ### Issue: Entities becoming unavailable/not working and/or defaulting to 0
 
-Newer AlphaESS inverter firmware can return data the integration does not
-handle yet, or nothing at all from some endpoints. To help add support for your
-inverter, open an issue and attach:
+Allow the [background startup checks](#startup-and-availability) to finish.
+Check **Inverter Cloud Connectivity**, **Telemetry Stale** and, for daily
+readings, **Daily Energy Date**. If only the derived solar readings are
+unavailable, [compare the source counters](#derived-solar-readings).
+For a persistent issue, review and attach both of the following.
 
 1. The diagnostics download: **Settings > Devices & services > Alpha ESS > ⋮ >
    Download diagnostics**.
-2. The response of the `alphaess.export_raw_snapshot` action, which is what the
-   API last returned from every endpoint (see
-   [Exporting the raw API responses](#exporting-the-raw-api-responses)).
+2. The [redacted API snapshot](#exporting-the-raw-api-responses) returned by
+   `alphaess.export_raw_snapshot`.
 
 Both replace serial numbers with `inverter_1`, `ev_charger_1` and so on, and
 redact credentials, keys and addresses. To query the API outside Home Assistant
 instead, use the
 [Postman collection](https://github.com/CharlesGillanders/alphaess-openAPI/blob/main/AlphaESS%20Open%20API.postman_collection.json)
-with your AppID, AppSecret and system serial, and remove the serial before
-posting the results.
+with private, local credentials. Review the results for credentials, serials
+and network information before sharing them.
 
 ## Services
+
+The four Alpha ESS actions appear under **Developer tools > Actions**.
+They remain registered during an entry reload. Battery actions require a
+serial managed by exactly one loaded account and a profile that allows the
+requested change. If a target is missing or ambiguous, Home Assistant reports
+the problem without sending a command.
 
 `alphaess.setbatterycharge` and `alphaess.setbatterydischarge` are immediate:
 each call reads the store that governs the system, replaces the two slots of
@@ -746,6 +837,10 @@ documents one legacy discharge update per 24 hours. The integration's
 readback verifies the cloud setting. Check **Battery Backup Reserve** in the
 app to confirm the effect on your inverter.
 
+If you leave the backup reserve profile, an existing **Battery Backup Reserve**
+entity keeps its ID and history and becomes unavailable. Selecting the reserve
+profile again makes it usable once the required settings can be read safely.
+
 If an older automation used `setbatterydischarge` with two zero-length
 windows solely to change the global reserve, replace that action with
 `set_backup_reserve`. The existing discharge action still edits timed
@@ -753,11 +848,10 @@ discharge, and its SOC value on periodic systems applies to the periods.
 
 ### Alpha ESS: Export Raw Snapshot
 
-`alphaess.export_raw_snapshot` returns the last response received from every
-AlphaESS endpoint the integration uses, redacted so it can be attached to an
-issue. It makes no API request; see
-[Exporting the raw API responses](#exporting-the-raw-api-responses). With one
-AlphaESS entry no field is needed; with more, pass one of:
+`alphaess.export_raw_snapshot` returns the [redacted responses already held
+by Home Assistant](#exporting-the-raw-api-responses). No API request is made.
+With one loaded Alpha ESS entry you can omit the target. For multiple
+entries, select one using any of these fields.
 
 | Field | Description |
 | --- | --- |

@@ -19,6 +19,7 @@ from homeassistant.exceptions import (
 )
 
 import custom_components.alphaess as init_mod
+import custom_components.alphaess.services as services
 from custom_components.alphaess import async_setup_entry
 from custom_components.alphaess.coordinator import (
     PERIODIC_NOT_ENTITLED,
@@ -104,23 +105,23 @@ class TestServiceTimeNormalisation:
     """
 
     def test_pads_a_single_digit_hour(self):
-        assert init_mod._api_time("9:00") == "09:00"
+        assert services._api_time("9:00") == "09:00"
 
     def test_rounds_to_the_quarter_hour(self):
-        assert init_mod._api_time("02:07") == "02:00"
-        assert init_mod._api_time("02:08") == "02:15"
+        assert services._api_time("02:07") == "02:00"
+        assert services._api_time("02:08") == "02:15"
 
     def test_leaves_a_valid_time_alone(self):
-        assert init_mod._api_time("13:45") == "13:45"
+        assert services._api_time("13:45") == "13:45"
 
     def test_midnight_wrap(self):
-        assert init_mod._api_time("23:53") == "00:00"
+        assert services._api_time("23:53") == "00:00"
 
     def test_rejects_nonsense(self):
         import voluptuous as vol
 
         with pytest.raises(vol.Invalid):
-            init_mod._api_time("not a time")
+            services._api_time("not a time")
 
 
 class TestReadsStayTolerant:
@@ -148,6 +149,7 @@ class TestReadsStayTolerant:
         """One dead endpoint should cost one value, not the whole inverter."""
         mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
         mock_api.getSumDataForCustomer.side_effect = _api_error(6017)
+        mock_api.getLastPowerData.return_value = {"soc": 52}
         coordinator = make_coordinator(models=["SMILE5-INV"])
 
         result = await coordinator._async_update_data()
@@ -356,7 +358,7 @@ class TestServicesReportCleanly:
         })
 
         with pytest.raises(HomeAssistantError, match="periodic schedule.*not updated"):
-            await init_mod._async_service_battery_charge(call)
+            await services._async_service_battery_charge(call)
 
         mock_api.setTimeChargeBySn.assert_awaited_once()
         mock_api.updateChargeConfigInfo.assert_not_awaited()
@@ -373,7 +375,7 @@ class TestServicesReportCleanly:
         })
 
         with pytest.raises(HomeAssistantError, match="connection reset"):
-            await init_mod._async_service_battery_discharge(call)
+            await services._async_service_battery_discharge(call)
 
         mock_api.setTimeChargeBySn.assert_not_awaited()
         mock_api.updateDisChargeConfigInfo.assert_not_awaited()
@@ -382,7 +384,7 @@ class TestServicesReportCleanly:
         ("handler", "writer", "data", "side"),
         [
             (
-                init_mod._async_service_battery_charge,
+                services._async_service_battery_charge,
                 "async_write_charge_config",
                 {
                     "serial": SERIAL,
@@ -396,7 +398,7 @@ class TestServicesReportCleanly:
                 "charge",
             ),
             (
-                init_mod._async_service_battery_discharge,
+                services._async_service_battery_discharge,
                 "async_write_discharge_config",
                 {
                     "serial": SERIAL,
@@ -513,7 +515,7 @@ class TestConfigFlowRejectsBadCredentials:
 
         client = MagicMock()
         client.getESSList = AsyncMock(side_effect=err)
-        monkeypatch.setattr(cf.alphaess, "alphaess", MagicMock(return_value=client))
+        monkeypatch.setattr(cf, "AlphaESSClient", MagicMock(return_value=client))
         monkeypatch.setattr(cf, "async_get_clientsession", MagicMock())
         return await cf.validate_input(
             mock_hass, {"AppID": "id", "AppSecret": "secret"})
@@ -540,7 +542,7 @@ class TestSetupHandlesRejection:
     async def _run(self, mock_hass, monkeypatch, err):
         client = MagicMock()
         client.getESSList = AsyncMock(side_effect=err)
-        monkeypatch.setattr(init_mod.alphaess, "alphaess", MagicMock(return_value=client))
+        monkeypatch.setattr(init_mod, "AlphaESSClient", MagicMock(return_value=client))
         monkeypatch.setattr(init_mod, "async_get_clientsession", MagicMock())
         return await async_setup_entry(mock_hass, self._entry())
 

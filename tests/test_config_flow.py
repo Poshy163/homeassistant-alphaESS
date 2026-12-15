@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 from alphaess.alphaess import AlphaESSApiError
+from homeassistant.helpers.selector import TextSelectorType
 
 from custom_components.alphaess import config_flow
 from custom_components.alphaess.config_flow import (
@@ -21,6 +22,8 @@ from custom_components.alphaess.const import (
     CONF_DISABLE_NOTIFICATIONS,
     CONF_IP_ADDRESS,
     CONF_SERIAL_NUMBER,
+    CONF_TIME_ZONE,
+    CONF_USE_HA_ENTITY_IDS,
     PROFILE_AUTOMATIC,
     PROFILE_LEGACY_SCHEDULE_ON_NULL,
     PROFILE_PRICE_BASED,
@@ -63,7 +66,7 @@ def mock_client(monkeypatch):
         return_value=[{"sysSn": "AL123", "minv": "SMILE5-INV"}]
     )
     monkeypatch.setattr(
-        config_flow.alphaess, "alphaess", MagicMock(return_value=client)
+        config_flow, "AlphaESSClient", MagicMock(return_value=client)
     )
     return client
 
@@ -75,7 +78,7 @@ class TestValidateInput:
         assert result["ess_list"][0]["sysSn"] == "AL123"
         mock_client.getESSList.assert_awaited_once_with()
         mock_client.authenticate.assert_not_called()
-        config_flow.alphaess.alphaess.assert_called_once_with(
+        config_flow.AlphaESSClient.assert_called_once_with(
             "app-id",
             "app-secret",
             session=config_flow.async_get_clientsession.return_value,
@@ -131,6 +134,7 @@ class TestUserFlow:
         result = await flow.async_step_user(None)
         assert result["type"] == "form"
         assert result["step_id"] == "user"
+        assert result["data_schema"].schema["AppSecret"].config["type"] == TextSelectorType.PASSWORD
 
     async def test_create_entry(self, mock_hass, mock_client):
         flow = _make_flow(mock_hass)
@@ -188,6 +192,36 @@ class TestReauthFlow:
         result = await flow.async_step_reauth({})
         assert result["type"] == "form"
         assert result["step_id"] == "reauth_confirm"
+        assert result["data_schema"].schema["AppSecret"].config["type"] == TextSelectorType.PASSWORD
+
+    @pytest.mark.parametrize("source", ["reauth", "reconfigure"])
+    async def test_credential_rotation_preserves_account_and_uses_ssl_option(self, source, mock_hass, mock_client):
+        entry = FakeEntry(data=USER_INPUT, options={"Verify SSL Certificate": False})
+        flow = self._make_reauth_flow(mock_hass, entry)
+        flow._get_reconfigure_entry = MagicMock(return_value=entry)
+        step = flow.async_step_reconfigure if source == "reconfigure" else flow.async_step_reauth_confirm
+        form = await step()
+        assert form["step_id"] == ("reconfigure" if source == "reconfigure" else "reauth_confirm")
+        assert list(form["data_schema"].schema) == ["AppSecret"]
+        assert form["data_schema"].schema["AppSecret"].config["type"] == TextSelectorType.PASSWORD
+        assert "app-secret" not in repr(form)
+        await step({"AppID": "another-account", "AppSecret": "new-secret"})
+        config_flow.AlphaESSClient.assert_called_once_with(
+            "app-id", "new-secret", session=config_flow.async_get_clientsession.return_value,
+            verify_ssl=False, raise_on_error=True,
+        )
+        flow.async_update_reload_and_abort.assert_called_once_with(
+            entry, data_updates={"AppSecret": "new-secret"}
+        )
+
+    async def test_invalid_secret_does_not_update_entry(self, mock_hass, mock_client):
+        flow = _make_flow(mock_hass)
+        flow._get_reconfigure_entry = MagicMock(return_value=FakeEntry())
+        mock_client.getESSList.side_effect = _api_error(6007)
+        result = await flow.async_step_reconfigure({"AppSecret": "invalid"})
+        assert result["errors"] == {"base": "invalid_auth"}
+        assert result["step_id"] == "reconfigure"
+        mock_hass.config_entries.async_update_entry.assert_not_called()
 
     async def test_reauth_success(self, mock_hass, mock_client):
         entry = FakeEntry()
@@ -232,6 +266,13 @@ class TestOptionsFlow:
         result = await handler.async_step_init(None)
         assert result["type"] == "form"
         assert result["step_id"] == "init"
+        assert result["data_schema"]({})[CONF_USE_HA_ENTITY_IDS] is False
+
+    async def test_use_ha_entity_ids_is_preserved(self):
+        handler = self._make({CONF_USE_HA_ENTITY_IDS: True})
+        form = await handler.async_step_init()
+        result = await handler.async_step_init(form["data_schema"]({}))
+        assert result["data"][CONF_USE_HA_ENTITY_IDS] is True
 
     async def test_save_preserves_internal_flags(self):
         handler = self._make(options={"_ev_entity_cleanup_done": True})
@@ -285,11 +326,27 @@ def _make_subentry_flow(mock_hass, api):
 
 
 class TestSubentryUserStep:
+    @pytest.mark.parametrize("action", ["request", "bind"])
+    async def test_binding_errors_never_echo_codes_in_notifications_or_logs(self, mock_hass, mock_api, caplog, action):
+        flow, _ = _make_subentry_flow(mock_hass, mock_api)
+        secret = "never-echo-this-code"
+        error = AlphaESSApiError(code=6004, path=f"?checkCode={secret}", expMsg=secret)
+        if action == "request":
+            mock_api.getVerificationCode.side_effect = error
+            await flow.async_step_user({"serial_number": "AL999", "check_code": secret})
+        else:
+            mock_api.bindSn.side_effect = error
+            flow._sysSn = "AL999"
+            await flow.async_step_verify({"verification_code": secret})
+        assert secret not in caplog.text
+        assert secret not in repr(mock_hass.services.async_call.call_args)
+
     async def test_form_shown(self, mock_hass, mock_api):
         flow, _ = _make_subentry_flow(mock_hass, mock_api)
         result = await flow.async_step_user(None)
         assert result["type"] == "form"
         assert result["step_id"] == "user"
+        assert result["data_schema"].schema["check_code"].config["type"] == TextSelectorType.PASSWORD
 
     async def test_verification_requested(self, mock_hass, mock_api):
         # Successful AlphaESS mutations return data:null -> None.
@@ -330,6 +387,7 @@ class TestSubentryVerifyStep:
         result = await flow.async_step_verify(None)
         assert result["type"] == "form"
         assert result["step_id"] == "verify"
+        assert result["data_schema"].schema["verification_code"].config["type"] == TextSelectorType.PASSWORD
 
     async def test_bind_success(self, mock_hass, mock_api):
         # Successful AlphaESS mutations return data:null -> None.
@@ -391,6 +449,23 @@ def _make_reconfigure_flow(mock_hass, api, subentry_data=None):
 
 
 class TestSubentryReconfigureStep:
+    @pytest.mark.parametrize("zone", ["Australia/Adelaide", "Europe/Berlin", ""])
+    async def test_set_or_clear_time_zone(self, mock_hass, mock_api, zone):
+        flow, _, _ = _make_reconfigure_flow(
+            mock_hass, mock_api, {CONF_SERIAL_NUMBER: "AL999", CONF_TIME_ZONE: "Europe/London"}
+        )
+        form = await flow.async_step_reconfigure()
+        assert form["data_schema"]({})[CONF_TIME_ZONE] == "Europe/London"
+        result = await flow.async_step_reconfigure({CONF_TIME_ZONE: f" {zone} "})
+        assert result["reason"] == "reconfigure_successful"
+        assert mock_hass.config_entries.async_update_subentry.call_args.kwargs["data"][CONF_TIME_ZONE] == zone
+
+    async def test_reject_unrecognised_zone(self, mock_hass, mock_api):
+        flow, _, _ = _make_reconfigure_flow(mock_hass, mock_api)
+        result = await flow.async_step_reconfigure({CONF_TIME_ZONE: "Nowhere/Atlantis"})
+        assert result["errors"] == {CONF_TIME_ZONE: "invalid_time_zone"}
+        mock_hass.config_entries.async_update_subentry.assert_not_called()
+
     async def test_form_shown(self, mock_hass, mock_api):
         flow, _, _ = _make_reconfigure_flow(mock_hass, mock_api)
         result = await flow.async_step_reconfigure(None)
@@ -412,6 +487,7 @@ class TestSubentryReconfigureStep:
         assert update.call_args.kwargs["data"] == {
             CONF_SERIAL_NUMBER: "AL999",
             CONF_IP_ADDRESS: "192.168.1.7",
+            CONF_TIME_ZONE: "",
             CONF_DISABLE_NOTIFICATIONS: False,
             CONF_CONTROL_PROFILE: PROFILE_AUTOMATIC,
         }

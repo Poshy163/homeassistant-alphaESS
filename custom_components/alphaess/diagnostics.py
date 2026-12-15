@@ -1,16 +1,18 @@
 """Diagnostics support for AlphaESS."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
-from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.redact import async_redact_data
 
+from .client import SECRET_FIELDS
 from .coordinator import AlphaESSDataUpdateCoordinator
 from .enums import AlphaESSNames
 
-TO_REDACT_CONFIG = {"AppID", "AppSecret"}
+TO_REDACT_CONFIG = SECRET_FIELDS | {"_migrated_ip", "ip_address"}
 
 # AlphaESSNames is a str-mixin enum, so members hash/compare as their values
 # and can be used directly alongside plain string keys.
@@ -42,7 +44,10 @@ async def async_get_config_entry_diagnostics(
 
     # Anonymise inverter serial numbers in the top-level keys
     inverters = {
-        f"inverter_{idx + 1}": async_redact_data(values, TO_REDACT_DATA)
+        f"inverter_{idx + 1}": async_redact_data(
+            {key: value.isoformat() if isinstance(value, date) else value for key, value in values.items()},
+            TO_REDACT_DATA | SECRET_FIELDS,
+        )
         for idx, values in enumerate(data_snapshot.values())
     }
 
@@ -73,7 +78,7 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry": {
             "data": async_redact_data(dict(entry.data), TO_REDACT_CONFIG),
-            "options": dict(entry.options),
+            "options": async_redact_data(dict(entry.options), TO_REDACT_CONFIG),
             "subentry_types": [
                 sub.subentry_type for sub in entry.subentries.values()
             ],

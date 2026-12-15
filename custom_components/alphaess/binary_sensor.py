@@ -11,9 +11,11 @@ from .const import (
 )
 from .coordinator import AlphaESSDataUpdateCoordinator
 from .device import build_inverter_device_info
-from .entity import default_object_id
+from .discovery import charger_devices, discovery_platform
+from .entity import configure_entity_identity
 from .enums import AlphaESSNames
 from .sensorlist import EV_CHARGER_BINARY_SENSORS, INVERTER_BINARY_SENSORS
+from .telemetry import ev_binary_sensors, inverter_binary_sensors
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -21,8 +23,9 @@ _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
 
 
-async def async_setup_entry(hass, entry, async_add_entities) -> None:
-    """Set up EV charger readiness binary sensors."""
+@discovery_platform
+def async_setup_entry(hass, entry, async_add_entities) -> None:
+    """Set up inverter, schedule and charger binary sensors."""
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
     for subentry in entry.subentries.values():
@@ -34,8 +37,9 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
             data = coordinator.data[serial]
             entities: list[BinarySensorEntity] = []
 
+            inverter_device_info = build_inverter_device_info(serial, data)
+            entities.extend(inverter_binary_sensors(coordinator, entry, serial, inverter_device_info))
             if data.get("Model") not in INVERTER_SETTING_BLACKLIST:
-                inverter_device_info = build_inverter_device_info(serial, data)
                 for description in INVERTER_BINARY_SENSORS:
                     entities.append(
                         AlphaScheduleControlBinarySensor(
@@ -47,8 +51,8 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
                         )
                     )
 
-            if (ev_device_info := coordinator.charger_device_info.get(serial)) is not None:
-                ev_charger = data[AlphaESSNames.evchargersn]
+            for ev_charger, ev_device_info, extra in charger_devices(coordinator, serial):
+                entities.extend(ev_binary_sensors(coordinator, entry, serial, ev_device_info, ev_charger))
                 for description in EV_CHARGER_BINARY_SENSORS:
                     entities.append(
                         AlphaEVReadinessBinarySensor(
@@ -56,7 +60,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
                             serial,
                             entry,
                             description,
-                            ev_serial=ev_charger,
+                            ev_serial=ev_charger, extra=extra,
                             device_info=ev_device_info,
                         )
                     )
@@ -86,7 +90,7 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
         self._name = description.name
         self._icon = description.icon
         self._entity_category = description.entity_category
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
 
         if device_info is not None:
             self._attr_device_info = device_info
@@ -105,7 +109,7 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
         serial_data = self._coordinator.data.get(self._serial)
         if serial_data is None:
             return False
-        return self._coordinator.cloud_available and serial_data.get(
+        return self._coordinator.inverter_cloud_available(self._serial) and serial_data.get(
             AlphaESSNames.ScheduleFlagsEnabled
         ) is not None
 
@@ -115,10 +119,6 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
             f"{self._config.entry_id}_{self._serial} - "
             f"{self._LEGACY_UNIQUE_ID_NAME}"
         )
-
-    @property
-    def name(self):
-        return f"{self._name}"
 
     @property
     def entity_category(self):
@@ -132,7 +132,7 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
 class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
     """Readiness sensor for EV charger start/stop commands."""
 
-    def __init__(self, coordinator, serial, config, description, ev_serial=None, device_info=None):
+    def __init__(self, coordinator, serial, config, description, ev_serial=None, extra=False, device_info=None):
         super().__init__(coordinator)
         self._coordinator = coordinator
         self._serial = serial
@@ -143,7 +143,9 @@ class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
         self._icon = description.icon
         self._entity_category = description.entity_category
         self._direction = description.direction
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        self._extra = extra
+        self._identity = f"{serial}_{ev_serial}" if extra else serial
+        configure_entity_identity(self, config, self._identity, self._name, ENTITY_ID_FORMAT)
 
         if device_info is not None:
             self._attr_device_info = device_info
@@ -154,29 +156,26 @@ class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
         if self._direction is None:
             return None
 
-        if self._coordinator.get_ev_charger_status_raw(self._serial) is None:
+        if self._coordinator.get_ev_charger_status_raw(self._serial, self._ev_serial if self._extra else None) is None:
             return None
 
-        return self._coordinator.can_control_ev(self._serial, self._direction)
+        return self._coordinator.can_control_ev(self._serial, self._direction, self._ev_serial if self._extra else None)
 
     @property
     def available(self) -> bool:
         """Readiness sensors require cloud EV data."""
         if not self.coordinator.last_update_success:
             return False
-        if not self._coordinator.cloud_available:
+        if not self._coordinator.inverter_cloud_available(self._serial):
             return False
-
+        if self._extra:
+            return self._ev_serial in self._coordinator.extra_chargers.get(self._serial, {})
         serial_data = self._coordinator.data.get(self._serial, {})
         return serial_data.get("EV Charger S/N") is not None
 
     @property
     def unique_id(self):
-        return f"{self._config.entry_id}_{self._serial} - {self._name}"
-
-    @property
-    def name(self):
-        return f"{self._name}"
+        return f"{self._config.entry_id}_{self._identity} - {self._name}"
 
     @property
     def entity_category(self):

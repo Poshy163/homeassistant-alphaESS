@@ -160,7 +160,7 @@ class TestBinarySensorSetup:
 
         await binary_setup(mock_hass, entry, add_entities)
         assert len(add_entities.entities) == (
-            len(EV_CHARGER_BINARY_SENSORS) + len(INVERTER_BINARY_SENSORS)
+            len(EV_CHARGER_BINARY_SENSORS) + len(INVERTER_BINARY_SENSORS) + 5 + 3
         )
 
     async def test_no_ev_charger_creates_only_inverter_sensors(
@@ -171,11 +171,8 @@ class TestBinarySensorSetup:
         entry = _entry_for([_inverter_subentry()], coordinator)
 
         await binary_setup(mock_hass, entry, add_entities)
-        assert len(add_entities.entities) == len(INVERTER_BINARY_SENSORS)
-        assert all(
-            isinstance(entity, AlphaScheduleControlBinarySensor)
-            for entity in add_entities.entities
-        )
+        assert len(add_entities.entities) == len(INVERTER_BINARY_SENSORS) + 5
+        assert sum(isinstance(e, AlphaScheduleControlBinarySensor) for e in add_entities.entities) == 1
 
     async def test_blacklisted_model_gets_no_schedule_sensor(
         self, mock_hass, make_coordinator, add_entities
@@ -185,7 +182,10 @@ class TestBinarySensorSetup:
         entry = _entry_for([_inverter_subentry(model="VT1000")], coordinator)
 
         await binary_setup(mock_hass, entry, add_entities)
-        assert add_entities.entities == []
+        assert {e._key for e in add_entities.entities} == {
+            "battery_charging", "battery_discharging", "inverter_cloud_connectivity",
+            "telemetry_stale", "pending_schedule_changes",
+        }
 
     async def test_serial_missing_skipped(self, mock_hass, make_coordinator, add_entities):
         coordinator = make_coordinator()
@@ -945,6 +945,92 @@ class TestSwitchStateSurvivesRestart:
         switch = AlphaSwitch(coordinator, SERIAL, FakeEntry(), description)
         switch.async_write_ha_state = MagicMock()
         return switch
+
+    async def test_deferred_schedule_read_restores_only_confirmed_flags(
+        self, make_coordinator, mock_api
+    ):
+        coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
+        coordinator.enable_staged_startup()
+        grid = self._switch(coordinator)
+        discharge = self._switch(coordinator, "ctrDis")
+        for switch, saved in ((grid, "off"), (discharge, "on")):
+            attributes = {
+                ATTR_LAST_CONFIRMED_STATE: saved,
+                ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
+            }
+            switch.async_get_last_state = AsyncMock(return_value=SimpleNamespace(
+                state="on" if saved == "off" else "off", attributes=attributes,
+            ))
+            await switch.async_added_to_hass()
+            # An inconclusive read cannot authorise restoration or erase it.
+            switch._handle_coordinator_update()
+            assert switch.extra_restore_state_data.as_dict() == attributes
+            assert switch.extra_state_attributes == {ATTR_LAST_CONFIRMED_STATE: "unknown"}
+            assert not switch.available
+        assert SERIAL not in coordinator._periodic_enable_intent
+
+        _seed_periodic(coordinator)
+        coordinator._periodic_enable_intent.clear()
+        coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
+        coordinator.startup_pending = False
+        coordinator.hass.loop.call_soon.reset_mock()
+        coordinator.async_update_listeners()
+        assert coordinator._periodic_enable_intent[SERIAL] == {"gridChargeCycle": 0, "ctrDisCycle": 1}
+        assert grid.is_on is False
+        assert discharge.is_on is True
+        assert coordinator.data[SERIAL][AlphaESSNames.ScheduleFlagsEnabled] is True
+        coordinator.hass.loop.call_soon.assert_called_once_with(coordinator.async_update_listeners)
+        coordinator.async_update_listeners()
+        coordinator.hass.loop.call_soon.assert_called_once()
+        mock_api.setTimeChargeBySn.assert_not_called()
+
+    async def test_reload_while_unavailable_preserves_periodic_intent(self, make_coordinator):
+        coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
+        pending = self._switch(coordinator)
+        pending.async_get_last_state = AsyncMock(return_value=SimpleNamespace(attributes={
+            ATTR_LAST_CONFIRMED_STATE: "on", ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
+        }))
+        await pending.async_added_to_hass()
+        saved = pending.extra_restore_state_data
+        reloaded = make_coordinator()
+        reloaded.data = {SERIAL: {"Model": "SMILE5-INV"}}
+        switch = self._switch(reloaded)
+        switch.async_get_last_extra_data = AsyncMock(return_value=saved)
+        switch.async_get_last_state = AsyncMock(return_value=SimpleNamespace(state="unavailable", attributes={}))
+        await switch.async_added_to_hass()
+        _seed_periodic(reloaded)
+        reloaded._periodic_enable_intent.clear()
+        reloaded.cloud_available = False
+        switch._handle_coordinator_update()
+        assert not switch.available
+        assert reloaded.recorded_schedule_flag(SERIAL, "gridCharge") == 1
+        assert switch.extra_restore_state_data.as_dict() == saved.as_dict()
+
+    @pytest.mark.parametrize("result", [False, None, True])
+    async def test_delayed_restore_respects_changed_store_or_newer_write(
+        self, make_coordinator, result
+    ):
+        coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
+        switch = self._switch(coordinator)
+        switch.async_get_last_state = AsyncMock(return_value=SimpleNamespace(attributes={
+            ATTR_LAST_CONFIRMED_STATE: "off", ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
+        }))
+        await switch.async_added_to_hass()
+        if result is True:
+            _seed_periodic(coordinator)
+            switch._handle_coordinator_update()
+            assert coordinator.recorded_schedule_flag(SERIAL, "gridCharge") == 1
+        else:
+            coordinator._periodic_readable[SERIAL] = result
+            switch._handle_coordinator_update()
+            assert switch.extra_restore_state_data is None
+            _seed_periodic(coordinator)
+            coordinator._periodic_enable_intent.clear()
+            switch._handle_coordinator_update()
+            assert coordinator.recorded_schedule_flag(SERIAL, "gridCharge") is None
 
     async def test_staged_off_display_restores_the_confirmed_on_value(
         self, make_coordinator

@@ -16,11 +16,19 @@
         "data": {
           "AppSecret": "AppSecret"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Alpha ESS",
+        "description": "Enter a new AppSecret for {app_id}. To use another account, add a separate integration entry.",
+        "data": {
+          "AppSecret": "AppSecret"
+        }
       }
     },
     "abort": {
       "already_configured": "Account is already configured",
-      "reauth_successful": "Re-authentication was successful"
+      "reauth_successful": "Re-authentication was successful",
+      "reconfigure_successful": "Account credentials updated."
     },
     "error": {
       "cannot_connect": "Failed to connect",
@@ -42,7 +50,8 @@
         "verification_request_failed": "Failed to request verification code. Please check the serial number and check code.",
         "bind_failed": "Failed to bind system. Please check the verification code.",
         "unbind_failed": "Failed to unbind system. Please try again.",
-        "invalid_ip": "Invalid IP address format."
+        "invalid_ip": "Invalid IP address format.",
+        "invalid_time_zone": "Enter a valid IANA time zone or leave this field blank."
       },
       "step": {
         "user": {
@@ -74,13 +83,15 @@
             "ip_address": "IP Address (optional)",
             "disable_notifications": "Disable notifications on charge/discharge confirmation",
             "control_profile": "Battery controls",
-            "confirm_unbind": "Unbind inverter from account"
+            "confirm_unbind": "Unbind inverter from account",
+            "time_zone": "Inverter time zone"
           },
           "data_description": {
             "ip_address": "Local IP address for direct connection to the inverter",
             "disable_notifications": "Disable persistent notifications when charge/discharge commands are sent",
             "control_profile": "Match this selection to the working mode in the AlphaESS app. Price-Based Control and Self-Consumption Plus keep battery controls read-only in Home Assistant. Set the Plus charging window and daily cap in the app. Choose backup reserve for Self-Consumption with both timers off. Choose legacy scheduling only if the inverter follows the two fixed slots. Review this selection before changing modes in the app.",
-            "confirm_unbind": "Check this box to unbind and remove this inverter from your AlphaESS account"
+            "confirm_unbind": "Check this box to unbind and remove this inverter from your AlphaESS account",
+            "time_zone": "Enter an IANA time zone such as Australia/Adelaide. Leave blank to use the Home Assistant time zone."
           }
         }
       }
@@ -105,19 +116,76 @@
           "scan_interval_seconds": "Full poll interval (seconds)",
           "alt_polling_mode": "Alt polling mode (split fast/slow)",
           "fast_scan_interval_seconds": "Fast poll interval (seconds)",
-          "assume_schedule_flags_enabled": "Assume scheduled charging and discharging are enabled when unknown"
+          "assume_schedule_flags_enabled": "Assume scheduled charging and discharging are enabled when unknown",
+          "use_ha_entity_ids": "Use Home Assistant entity ID format"
         },
         "data_description": {
           "scan_interval_seconds": "Interval for all data: summary, energy, config, and power. When alt polling mode is enabled this becomes the slow/full poll interval.",
           "alt_polling_mode": "When enabled, live power data (SOC, PV, grid, battery, load) polls at the fast interval, while summary, energy, and config data polls at the full poll interval.",
           "fast_scan_interval_seconds": "Interval for live power data when alt polling mode is enabled. Default 15 seconds.",
-          "assume_schedule_flags_enabled": "Some systems (UK/EU) report both schedule flags as 0 whatever the app shows, so Home Assistant has no record of them until the Scheduled Charging and Scheduled Discharging switches have been set once, and every service call or duration button is refused until then. Turn this on to send 1 for any flag Home Assistant has no record of; a switch you have set always wins, and the pair is recorded once a write succeeds. Leave it off if either schedule is meant to stay off in the app."
+          "assume_schedule_flags_enabled": "Some systems (UK/EU) report both schedule flags as 0 whatever the app shows, so Home Assistant has no record of them until the Scheduled Charging and Scheduled Discharging switches have been set once, and every service call or duration button is refused until then. Turn this on to send 1 for any flag Home Assistant has no record of; a switch you have set always wins, and the pair is recorded once a write succeeds. Leave it off if either schedule is meant to stay off in the app.",
+          "use_ha_entity_ids": "Use Home Assistant naming for new entities. Existing entity IDs stay unchanged."
         }
       }
     }
   },
   "entity": {
     "sensor": {
+      "grid_import_power": {
+        "name": "Grid import power"
+      },
+      "grid_export_power": {
+        "name": "Grid export power"
+      },
+      "battery_charging_power": {
+        "name": "Battery charging power"
+      },
+      "battery_discharging_power": {
+        "name": "Battery discharging power"
+      },
+      "battery_operating_state": {
+        "name": "Battery operating state",
+        "state": {
+          "charging": "Charging",
+          "discharging": "Discharging",
+          "idle": "Idle"
+        }
+      },
+      "last_successful_power_update": {
+        "name": "Last successful power update"
+      },
+      "configured_battery_control_profile": {
+        "name": "Configured battery control profile",
+        "state": {
+          "automatic": "Automatic",
+          "price_based": "Price-Based Control",
+          "self_consumption_plus": "Self-Consumption Plus",
+          "self_consumption_reserve": "Self-Consumption backup reserve",
+          "legacy_schedule_on_null": "Legacy two-slot scheduling when periodic data is empty"
+        }
+      },
+      "schedule_data_source": {
+        "name": "Schedule data source",
+        "state": {
+          "periodic": "Periodic schedule",
+          "legacy_backup": "Legacy fallback",
+          "legacy_override": "Legacy override",
+          "none": "No schedule data"
+        }
+      },
+      "schedule_cycle_type": {
+        "name": "Schedule cycle type",
+        "state": {
+          "daily": "Daily",
+          "weekly": "Weekly"
+        }
+      },
+      "charge_period_count": {
+        "name": "Charge period count"
+      },
+      "discharge_period_count": {
+        "name": "Discharge period count"
+      },
       "ev_charger_status": {
         "name": "EV Charger Status",
         "state": {
@@ -178,6 +246,364 @@
           "connected_ok": "Connected OK",
           "unknown_error": "Unknown Error"
         }
+      },
+      "daily_pv_generation": {
+        "name": "Daily PV generation"
+      },
+      "daily_grid_consumption": {
+        "name": "Daily grid consumption"
+      },
+      "daily_feed_in": {
+        "name": "Daily feed-in"
+      },
+      "daily_grid_charge": {
+        "name": "Daily grid charge"
+      },
+      "daily_battery_charge": {
+        "name": "Daily battery charge"
+      },
+      "daily_battery_discharge": {
+        "name": "Daily battery discharge"
+      },
+      "daily_ev_charging_energy": {
+        "name": "Daily EV charging energy"
+      },
+      "daily_energy_date": {
+        "name": "Daily energy date"
+      },
+      "currency_code": {
+        "name": "Currency code"
+      },
+      "poll_mode": {
+        "name": "Poll mode"
+      },
+      "last_poll_type": {
+        "name": "Last poll type"
+      },
+      "last_full_poll": {
+        "name": "Last full poll"
+      },
+      "poll_tick_count": {
+        "name": "Poll tick count"
+      },
+      "periodic_schedule_read": {
+        "name": "Periodic schedule read"
+      },
+      "local_ip": {
+        "name": "Local IP"
+      },
+      "connected_ssid": {
+        "name": "Connected SSID"
+      },
+      "software_version": {
+        "name": "Software version"
+      },
+      "hardware_version": {
+        "name": "Hardware version"
+      },
+      "device_serial_number": {
+        "name": "Device serial number"
+      },
+      "ev_charger_s_n": {
+        "name": "Serial number"
+      },
+      "ev_charger_model": {
+        "name": "Model"
+      },
+      "ev_charger_count": {
+        "name": "Charger count"
+      },
+      "ev_charger_status_raw": {
+        "name": "Raw status"
+      },
+      "solar_production": {
+        "name": "Solar production"
+      },
+      "solar_to_battery": {
+        "name": "Solar to battery"
+      },
+      "solar_to_grid": {
+        "name": "Solar to grid"
+      },
+      "solar_to_load": {
+        "name": "Solar to load"
+      },
+      "total_load": {
+        "name": "Total load"
+      },
+      "grid_to_load": {
+        "name": "Grid to load"
+      },
+      "grid_to_battery": {
+        "name": "Grid to battery"
+      },
+      "charge": {
+        "name": "Charge"
+      },
+      "discharge": {
+        "name": "Discharge"
+      },
+      "ev_charger": {
+        "name": "EV charger"
+      },
+      "instantaneous_generation": {
+        "name": "Generation"
+      },
+      "instantaneous_ppv1": {
+        "name": "PPV1"
+      },
+      "instantaneous_ppv2": {
+        "name": "PPV2"
+      },
+      "instantaneous_ppv3": {
+        "name": "PPV3"
+      },
+      "instantaneous_ppv4": {
+        "name": "PPV4"
+      },
+      "instantaneous_grid_i_o_l1": {
+        "name": "Grid I/O L1"
+      },
+      "instantaneous_grid_i_o_l2": {
+        "name": "Grid I/O L2"
+      },
+      "instantaneous_grid_i_o_l3": {
+        "name": "Grid I/O L3"
+      },
+      "instantaneous_battery_soc": {
+        "name": "Battery SOC"
+      },
+      "instantaneous_battery_i_o": {
+        "name": "Battery I/O"
+      },
+      "instantaneous_grid_i_o_total": {
+        "name": "Grid I/O total"
+      },
+      "instantaneous_load": {
+        "name": "Load"
+      },
+      "total_generation": {
+        "name": "Total generation"
+      },
+      "total_income": {
+        "name": "Total income"
+      },
+      "self_consumption": {
+        "name": "Self consumption"
+      },
+      "self_sufficiency": {
+        "name": "Self sufficiency"
+      },
+      "ems_status": {
+        "name": "EMS status"
+      },
+      "maximum_battery_capacity": {
+        "name": "Maximum battery capacity"
+      },
+      "installed_capacity": {
+        "name": "Installed capacity"
+      },
+      "current_capacity": {
+        "name": "Current capacity"
+      },
+      "charge_time_1": {
+        "name": "Charge time 1"
+      },
+      "charge_time_2": {
+        "name": "Charge time 2"
+      },
+      "discharge_time_1": {
+        "name": "Discharge time 1"
+      },
+      "discharge_time_2": {
+        "name": "Discharge time 2"
+      },
+      "charging_range": {
+        "name": "Charging range"
+      },
+      "battery_model": {
+        "name": "Battery model"
+      },
+      "inverter_nominal_power": {
+        "name": "Rated inverter power"
+      },
+      "pv_nominal_power": {
+        "name": "Rated PV power"
+      },
+      "pmeterdc": {
+        "name": "DC meter power"
+      },
+      "electric_vehicle_power_one": {
+        "name": "Electric vehicle power one"
+      },
+      "electric_vehicle_power_two": {
+        "name": "Electric vehicle power two"
+      },
+      "electric_vehicle_power_three": {
+        "name": "Electric vehicle power three"
+      },
+      "electric_vehicle_power_four": {
+        "name": "Electric vehicle power four"
+      },
+      "pev": {
+        "name": "EV charging power"
+      },
+      "preall1": {
+        "name": "Active power L1"
+      },
+      "preall2": {
+        "name": "Active power L2"
+      },
+      "preall3": {
+        "name": "Active power L3"
+      },
+      "co2_reduction": {
+        "name": "CO₂ reduction"
+      },
+      "trees_planted": {
+        "name": "Trees planted"
+      },
+      "today_s_generation": {
+        "name": "Today's generation"
+      },
+      "today_s_income": {
+        "name": "Today's income"
+      },
+      "state_of_charge": {
+        "name": "State of charge"
+      },
+      "carbon_reduction": {
+        "name": "Carbon reduction"
+      }
+    },
+    "button": {
+      "15_minute_discharge": {
+        "name": "Discharge for 15 minutes"
+      },
+      "30_minute_discharge": {
+        "name": "Discharge for 30 minutes"
+      },
+      "60_minute_discharge": {
+        "name": "Discharge for 60 minutes"
+      },
+      "15_minute_charge": {
+        "name": "Charge for 15 minutes"
+      },
+      "30_minute_charge": {
+        "name": "Charge for 30 minutes"
+      },
+      "60_minute_charge": {
+        "name": "Charge for 60 minutes"
+      },
+      "apply_charge_discharge_schedule": {
+        "name": "Apply charge/discharge schedule"
+      },
+      "discard_schedule_changes": {
+        "name": "Discard schedule changes"
+      },
+      "reset_charge_discharge": {
+        "name": "Reset charge/discharge"
+      },
+      "stop_charging": {
+        "name": "Stop charging"
+      },
+      "start_charging": {
+        "name": "Start charging"
+      }
+    },
+    "number": {
+      "charge_cut_off_soc": {
+        "name": "Charge cut-off SOC"
+      },
+      "discharge_to_soc": {
+        "name": "Discharge to SOC"
+      },
+      "charge_power_1": {
+        "name": "Charge power 1"
+      },
+      "charge_power_2": {
+        "name": "Charge power 2"
+      },
+      "discharge_power_1": {
+        "name": "Discharge power 1"
+      },
+      "discharge_power_2": {
+        "name": "Discharge power 2"
+      },
+      "ev_charger_current_setting": {
+        "name": "Charging current"
+      },
+      "battery_backup_reserve": {
+        "name": "Battery backup reserve"
+      }
+    },
+    "time": {
+      "charge_start_time_1": {
+        "name": "Charge start time 1"
+      },
+      "charge_end_time_1": {
+        "name": "Charge end time 1"
+      },
+      "charge_start_time_2": {
+        "name": "Charge start time 2"
+      },
+      "charge_end_time_2": {
+        "name": "Charge end time 2"
+      },
+      "discharge_start_time_1": {
+        "name": "Discharge start time 1"
+      },
+      "discharge_end_time_1": {
+        "name": "Discharge end time 1"
+      },
+      "discharge_start_time_2": {
+        "name": "Discharge start time 2"
+      },
+      "discharge_end_time_2": {
+        "name": "Discharge end time 2"
+      }
+    },
+    "binary_sensor": {
+      "battery_charging": {
+        "name": "Battery charging"
+      },
+      "battery_discharging": {
+        "name": "Battery discharging"
+      },
+      "inverter_cloud_connectivity": {
+        "name": "Inverter cloud connectivity"
+      },
+      "telemetry_stale": {
+        "name": "Telemetry stale"
+      },
+      "pending_schedule_changes": {
+        "name": "Pending schedule changes"
+      },
+      "ev_connected": {
+        "name": "EV connected"
+      },
+      "ev_charging": {
+        "name": "EV charging"
+      },
+      "ev_charger_fault": {
+        "name": "EV charger fault"
+      },
+      "recorded_schedule_flags_enabled": {
+        "name": "Recorded schedule flags enabled"
+      },
+      "can_start_charging": {
+        "name": "Can start charging"
+      },
+      "can_stop_charging": {
+        "name": "Can stop charging"
+      }
+    },
+    "switch": {
+      "scheduled_charging": {
+        "name": "Scheduled charging"
+      },
+      "scheduled_discharging": {
+        "name": "Scheduled discharging"
       }
     }
   }

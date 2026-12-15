@@ -1,5 +1,6 @@
 """Alpha ESS Sensor definitions."""
 import logging
+from functools import partial
 
 from homeassistant.components.sensor import ENTITY_ID_FORMAT, SensorDeviceClass, SensorEntity
 from homeassistant.const import CURRENCY_DOLLAR
@@ -19,7 +20,9 @@ from .const import (
 from .coordinator import AlphaESSDataUpdateCoordinator
 from .currency import normalize_currency_unit
 from .device import build_inverter_device_info
-from .entity import default_object_id
+from .discovery import charger_devices, discovery_platform
+from .energy import RESET_AFTER, reset_time
+from .entity import configure_entity_identity
 from .enums import AlphaESSNames
 from .sensorlist import (
     EV_CHARGING_DETAILS,
@@ -27,6 +30,7 @@ from .sensorlist import (
     LIMITED_SENSOR_DESCRIPTIONS,
     LOCAL_IP_SYSTEM_SENSORS,
 )
+from .telemetry import inverter_sensors
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,9 +39,18 @@ PARALLEL_UPDATES = 0
 LOCAL_SENSOR_KEYS = frozenset(description.key for description in LOCAL_IP_SYSTEM_SENSORS)
 
 
-# Map common currency symbols to ISO 4217 codes.
-# SensorDeviceClass.MONETARY expects an ISO 4217 currency code; raw symbols
-# (e.g. '€') would produce invalid-unit warnings and broken statistics.
+DATED_TOTALS = {
+    AlphaESSNames.DailyPvGeneration, AlphaESSNames.DailyGridConsumption, AlphaESSNames.DailyFeedIn,
+    AlphaESSNames.DailyGridCharge, AlphaESSNames.DailyBatteryCharge, AlphaESSNames.DailyBatteryDischarge,
+    AlphaESSNames.DailyEvChargingEnergy, AlphaESSNames.SolarToBattery, AlphaESSNames.SolarToLoad,
+}
+POWER_KEYS = {
+    AlphaESSNames.Generation, AlphaESSNames.Load, AlphaESSNames.BatterySOC, AlphaESSNames.BatteryIO,
+    AlphaESSNames.GridIOTotal, AlphaESSNames.GridIOL1, AlphaESSNames.GridIOL2, AlphaESSNames.GridIOL3,
+    AlphaESSNames.PPV1, AlphaESSNames.PPV2, AlphaESSNames.PPV3, AlphaESSNames.PPV4, AlphaESSNames.pmeterDc,
+    AlphaESSNames.PrealL1, AlphaESSNames.PrealL2, AlphaESSNames.PrealL3, AlphaESSNames.StateOfCharge, AlphaESSNames.pev,
+}
+
 EV_RELATED_KEYS = {
     AlphaESSNames.evchargersn,
     AlphaESSNames.evchargermodel,
@@ -89,23 +102,43 @@ AU_MIGRATION_NULLABLE_KEYS = {
 }
 
 
-async def async_setup_entry(hass, entry, async_add_entities) -> None:
+def _currency(hass, data):
+    """Resolve the site's currency, falling back only after its summary was attempted."""
+    return normalize_currency_unit(
+        data.get(AlphaESSNames.CurrencyCode) or data.get("Currency"), hass.config.currency,
+    )
+
+
+def _descriptions(model):
+    """Choose the same descriptions for initial and deferred registration."""
+    return LIMITED_SENSOR_DESCRIPTIONS if model in LIMITED_INVERTER_SENSOR_LIST else FULL_SENSOR_DESCRIPTIONS
+
+
+def _add_income_sensors(hass, entry, async_add_entities, ready: set[str]) -> None:
+    """Add only the monetary sensors for each newly resolved site."""
+    coordinator = entry.runtime_data
+    for subentry in entry.subentries.values():
+        serial = subentry.data.get(CONF_SERIAL_NUMBER)
+        if subentry.subentry_type != SUBENTRY_TYPE_INVERTER or serial not in ready:
+            continue
+        data = coordinator.data[serial]
+        currency = _currency(hass, data)
+        device_info = build_inverter_device_info(serial, data)
+        async_add_entities(
+            [
+                AlphaESSSensor(coordinator, entry, serial, description, currency, device_info=device_info)
+                for description in _descriptions(data.get("Model"))
+                if description.device_class == SensorDeviceClass.MONETARY
+            ],
+            config_subentry_id=subentry.subentry_id,
+        )
+
+
+@partial(discovery_platform, on_currency_ready=_add_income_sensors)
+def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Set up sensor entities for each subentry."""
 
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
-
-    full_key_supported_states = {
-        description.key: description for description in FULL_SENSOR_DESCRIPTIONS
-    }
-    limited_key_supported_states = {
-        description.key: description for description in LIMITED_SENSOR_DESCRIPTIONS
-    }
-
-    local_ip_supported_states = {
-        description.key: description for description in LOCAL_IP_SYSTEM_SENSORS
-    }
-
-    _LOGGER.info("Initializing Inverters")
 
     # Create entities per inverter subentry
     for subentry in entry.subentries.values():
@@ -116,80 +149,49 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
             data = coordinator.data[serial]
             model = data.get("Model")
-            currency = normalize_currency_unit(
-                data.get(AlphaESSNames.CurrencyCode) or data.get("Currency"),
-                hass.config.currency,
-            )
+            defer_currency = coordinator.defers_currency(serial)
+            currency = None if defer_currency else _currency(hass, data)
 
-            _LOGGER.info("New Inverter: Serial: %s, Model: %s", serial, model)
+            _LOGGER.debug("Discovering sensors for model %s", model)
 
             inverter_device_info = build_inverter_device_info(serial, data)
 
-            inverter_entities: list[AlphaESSSensor] = []
+            inverter_entities: list[SensorEntity] = []
 
-            if model in LIMITED_INVERTER_SENSOR_LIST:
-                for description in limited_key_supported_states:
-                    if (
-                        description == AlphaESSNames.pev
-                        and data.get(AlphaESSNames.ElectricVehiclePowerOne) is None
-                    ):
-                        continue
-                    if (
-                        description in EV_CONNECTOR_POWER_KEYS
-                        and data.get(description) is None
-                    ):
-                        continue
-                    inverter_entities.append(
-                        AlphaESSSensor(
-                            coordinator, entry, serial,
-                            limited_key_supported_states[description],
-                            currency, device_info=inverter_device_info,
-                        )
-                    )
-            else:
-                for description in full_key_supported_states:
-                    if (
-                        description == AlphaESSNames.pev
-                        and data.get(AlphaESSNames.ElectricVehiclePowerOne) is None
-                    ):
-                        continue
-                    if (
-                        description in EV_CONNECTOR_POWER_KEYS
-                        and data.get(description) is None
-                    ):
-                        continue
-                    inverter_entities.append(
-                        AlphaESSSensor(
-                            coordinator, entry, serial,
-                            full_key_supported_states[description],
-                            currency, device_info=inverter_device_info,
-                        )
-                    )
+            for description in _descriptions(model):
+                # Core stores the monetary unit at registration. Wait for this
+                # inverter's summary before choosing its currency or the fallback.
+                if defer_currency and description.device_class == SensorDeviceClass.MONETARY:
+                    continue
+                if (
+                    description.key == AlphaESSNames.pev
+                    and data.get(AlphaESSNames.evchargersn) is None
+                    and not any(data.get(key) is not None for key in EV_CONNECTOR_POWER_KEYS)
+                ):
+                    continue
+                if description.key in EV_CONNECTOR_POWER_KEYS and data.get(description.key) is None:
+                    continue
+                inverter_entities.append(
+                    AlphaESSSensor(coordinator, entry, serial, description, currency, device_info=inverter_device_info)
+                )
 
             if coordinator.ip_address_map.get(serial) or data.get(AlphaESSNames.localIP) not in (None, "", "0"):
-                _LOGGER.info("New local IP system sensor for %s", serial)
-                for description in LOCAL_IP_SYSTEM_SENSORS:
-                    inverter_entities.append(
-                        AlphaESSSensor(
-                            coordinator, entry, serial,
-                            local_ip_supported_states[description.key],
-                            currency, device_info=inverter_device_info,
-                        )
-                    )
-
-            if (ev_device_info := coordinator.charger_device_info.get(serial)) is not None:
-                _LOGGER.info(
-                    "New EV Charger: Serial: %s, Model: %s",
-                    data[AlphaESSNames.evchargersn], data.get(AlphaESSNames.evchargermodel),
+                inverter_entities.extend(
+                    AlphaESSSensor(coordinator, entry, serial, description, currency, device_info=inverter_device_info)
+                    for description in LOCAL_IP_SYSTEM_SENSORS
                 )
+
+            for sn, ev_device_info, extra in charger_devices(coordinator, serial):
                 inverter_entities.extend(
                     AlphaESSSensor(
                         coordinator, entry, serial, description,
-                        currency, device_info=ev_device_info,
+                        currency, device_info=ev_device_info, extra_serial=sn if extra else None,
                     )
                     for description in EV_CHARGING_DETAILS
+                    if not extra or description.key != AlphaESSNames.evchargercount
                 )
 
+            inverter_entities.extend(inverter_sensors(coordinator, entry, serial, inverter_device_info))
             async_add_entities(
                 inverter_entities,
                 config_subentry_id=subentry.subentry_id,
@@ -199,7 +201,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 class AlphaESSSensor(CoordinatorEntity, SensorEntity):
     """Alpha ESS Base Sensor."""
 
-    def __init__(self, coordinator, config, serial, key_supported_states, currency, device_info=None):
+    def __init__(self, coordinator, config, serial, key_supported_states, currency, device_info=None, extra_serial=None):
         """Initialize the sensor."""
         super().__init__(coordinator)
         self._config = config
@@ -207,11 +209,14 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
         self._name = key_supported_states.name
         self._entity_category = key_supported_states.entity_category
         self._icon = key_supported_states.icon
+        self._attr_entity_registry_enabled_default = key_supported_states.entity_registry_enabled_default
         self._device_class = key_supported_states.device_class
         self._state_class = key_supported_states.state_class
         self._serial = serial
         self._coordinator = coordinator
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        self._extra_serial = extra_serial
+        self._identity = f"{serial}_{extra_serial}" if extra_serial else serial
+        configure_entity_identity(self, config, self._identity, self._name, ENTITY_ID_FORMAT)
 
         if key_supported_states.native_unit_of_measurement == CURRENCY_DOLLAR:
             self._native_unit_of_measurement = currency
@@ -224,12 +229,23 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
     @property
     def unique_id(self):
         """Return a unique ID to use for this entity."""
-        return f"{self._config.entry_id}_{self._serial} - {self._name}"
+        return f"{self._config.entry_id}_{self._identity} - {self._name}"
 
     @property
-    def name(self):
-        """Return the name of the sensor."""
-        return f"{self._name}"
+    def _values(self):
+        if self._extra_serial:
+            return self._coordinator.extra_chargers.get(self._serial, {}).get(self._extra_serial, {})
+        return self._coordinator.data.get(self._serial, {})
+
+    @property
+    def last_reset(self):
+        """Reset daily totals only when their source date changes."""
+        if self._key not in DATED_TOTALS:
+            return None
+        reset = reset_time(self._config, self._serial, self._values.get(AlphaESSNames.DailyEnergyDate))
+        if reset is not None and reset.timestamp() > self._config.data.get(RESET_AFTER, 0):
+            return reset
+        return None
 
     @property
     def available(self) -> bool:
@@ -238,17 +254,28 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
             return False
         if self._coordinator.data is None:
             return False
-        serial_data = self._coordinator.data.get(self._serial)
-        if serial_data is None:
+        serial_data = self._values
+        if not serial_data:
             return False
 
+        if (
+            self._key not in LOCAL_SENSOR_KEYS
+            and self._key not in {AlphaESSNames.PollMode, AlphaESSNames.LastPollType,
+                                  AlphaESSNames.LastFullPoll, AlphaESSNames.PollTickCount}
+            and not self._coordinator.inverter_cloud_available(self._serial)
+        ):
+            return False
         if self._key in EV_RELATED_KEYS and serial_data.get(AlphaESSNames.evchargersn) is None:
             return False
 
-        if self._key in (AlphaESSNames.pev, AlphaESSNames.ElectricVehiclePowerOne):
-            return serial_data.get(AlphaESSNames.ElectricVehiclePowerOne) is not None
+        if self._key in DATED_TOTALS:
+            return serial_data.get(self._key) is not None and reset_time(
+                self._config, self._serial, serial_data.get(AlphaESSNames.DailyEnergyDate)
+            ) is not None
+        if self._key in POWER_KEYS or self._key in EV_CONNECTOR_POWER_KEYS:
+            return not serial_data.get("Telemetry Stale", False) and serial_data.get(self._key) is not None
 
-        if self._key in EV_CONNECTOR_POWER_KEYS or self._key in LOCAL_SENSOR_KEYS:
+        if self._key in LOCAL_SENSOR_KEYS:
             return serial_data.get(self._key) is not None
 
         # Summary sensors from the getSumDataForCustomer endpoint affected by
@@ -269,7 +296,7 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
 
         # Handle EV charger status enum
         if self._key == AlphaESSNames.evchargerstatus:
-            raw_state = self._coordinator.data.get(self._serial, {}).get(self._key)
+            raw_state = self._values.get(self._key)
             if raw_state is None:
                 return None
             try:
@@ -286,7 +313,7 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
         }
 
         if self._key in _STATUS_LOOKUPS:
-            raw_state = self._coordinator.data.get(self._serial, {}).get(self._key)
+            raw_state = self._values.get(self._key)
             if raw_state is None:
                 return None
             lookup, default = _STATUS_LOOKUPS[self._key]
@@ -295,12 +322,7 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
             except (ValueError, TypeError):
                 return default
 
-        if self._key in [AlphaESSNames.ChargeTime1, AlphaESSNames.ChargeTime2,
-                         AlphaESSNames.DischargeTime1, AlphaESSNames.DischargeTime2]:
-            return self._coordinator.data.get(self._serial, {}).get(self._key)
-
-        # Normal sensor handling - use the key instead of name for consistency
-        return self._coordinator.data.get(self._serial, {}).get(self._key)
+        return self._values.get(self._key)
 
     @property
     def native_unit_of_measurement(self):
@@ -350,7 +372,7 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
             return "four_g_status"
         if self._key == AlphaESSNames.wifiStatus and self._device_class == SensorDeviceClass.ENUM:
             return "wifi_status"
-        return None
+        return super().translation_key
 
     @property
     def state_class(self):

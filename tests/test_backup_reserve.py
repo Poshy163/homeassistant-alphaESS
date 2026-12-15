@@ -5,13 +5,13 @@ from types import SimpleNamespace
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 
-from custom_components.alphaess import _async_service_backup_reserve
 from custom_components.alphaess.const import (
     CONF_CONTROL_PROFILE,
     CONF_SERIAL_NUMBER,
     PROFILE_SELF_CONSUMPTION_RESERVE,
 )
 from custom_components.alphaess.number import AlphaBackupReserveNumber, async_setup_entry
+from custom_components.alphaess.services import _async_service_backup_reserve
 
 from .conftest import FakeEntry
 from .test_periodic_schedule import (
@@ -151,7 +151,7 @@ async def test_number_reads_live_value_and_never_overlays_periodic_state(reserve
     assert number.native_value is None
     assert not number.available
     await reserve.async_probe_periodic_readable(SERIAL)
-    polled = await reserve._fetch_inverter_data(SERIAL, {"minv": "SMILE-G3"}, 0)
+    polled = await reserve._fetch_inverter_data(SERIAL, {"minv": "SMILE-G3"})
     assert "DisChargeConfig" not in polled
     assert "ChargeConfig" not in polled
     assert number.available
@@ -161,5 +161,5 @@ async def test_number_reads_live_value_and_never_overlays_periodic_state(reserve
     reserve.cloud_available = False
     assert not number.available
     mock_api.getChargeConfigInfo.return_value = None
-    await reserve._fetch_inverter_data(SERIAL, {"minv": "SMILE-G3"}, 0)
+    await reserve._fetch_inverter_data(SERIAL, {"minv": "SMILE-G3"})
     assert number.native_value is None

@@ -4,7 +4,7 @@ from typing import Any
 
 from homeassistant.components.switch import ENTITY_ID_FORMAT, SwitchEntity
 from homeassistant.core import callback
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
@@ -12,9 +12,10 @@ from .const import (
     INVERTER_SETTING_BLACKLIST,
     SUBENTRY_TYPE_INVERTER,
 )
-from .coordinator import AlphaESSDataUpdateCoordinator
+from .coordinator import PERIODIC_READ_UNKNOWN, AlphaESSDataUpdateCoordinator
 from .device import build_inverter_device_info
-from .entity import default_object_id
+from .discovery import discovery_platform
+from .entity import configure_entity_identity
 from .sensorlist import CHARGE_DISCHARGE_SWITCHES
 
 _LOGGER = logging.getLogger(__name__)
@@ -26,7 +27,8 @@ ATTR_LAST_CONFIRMED_STATE = "last_confirmed_state"
 ATTR_CONFIRMED_SCHEDULE_STORE = "confirmed_schedule_store"
 
 
-async def async_setup_entry(hass, entry, async_add_entities) -> None:
+@discovery_platform
+def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Set up AlphaESS switch entities."""
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
@@ -85,7 +87,8 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         self._entity_category = description.entity_category
         self._coordinator_key = description.coordinator_key
         self._optimistic_state: bool | None = None
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        self._pending_restore: int | None = None
+        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
 
         if device_info is not None:
             self._attr_device_info = device_info
@@ -104,6 +107,7 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
     def _handle_coordinator_update(self) -> None:
         """Clear optimistic state when coordinator provides fresh data."""
         self._optimistic_state = None
+        self._restore_periodic_flag()
         super()._handle_coordinator_update()
 
     @property
@@ -118,6 +122,19 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
             attributes[ATTR_CONFIRMED_SCHEDULE_STORE] = "periodic"
         return attributes
 
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData | None:
+        """Keep confirmed intent even when Core omits unavailable state attributes."""
+        if self._pending_restore is not None:
+            return RestoredExtraData({
+                ATTR_LAST_CONFIRMED_STATE: "on" if self._pending_restore else "off",
+                ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
+            })
+        attributes = self.extra_state_attributes
+        if ATTR_CONFIRMED_SCHEDULE_STORE not in attributes:
+            return None
+        return RestoredExtraData(attributes)
+
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:
         """Keep recorded intent and pending edits when renamed on Core 2026.11+."""
@@ -126,27 +143,43 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
     async def async_added_to_hass(self) -> None:
         """Hand the last published state back as the recorded answer."""
         await super().async_added_to_hass()
-        last_state = await self.async_get_last_state()
-        if last_state is None:
-            return
-        attributes = getattr(last_state, "attributes", {}) or {}
+        if extra := await self.async_get_last_extra_data():
+            attributes = extra.as_dict()
+        else:
+            last_state = await self.async_get_last_state()
+            attributes = getattr(last_state, "attributes", {}) or {}
         # Earlier versions saved an identical state for both schedule stores.
         # Its source cannot be reconstructed when restoring after an upgrade.
-        if (
-            attributes.get(ATTR_CONFIRMED_SCHEDULE_STORE) != "periodic"
-            or not self._coordinator.has_periodic_schedule_snapshot(self._serial)
-        ):
+        if attributes.get(ATTR_CONFIRMED_SCHEDULE_STORE) != "periodic":
             return
         restored = attributes.get(ATTR_LAST_CONFIRMED_STATE)
         if restored not in ("on", "off"):
             return
-        value = 1 if restored == "on" else 0
+        self._pending_restore = int(restored == "on")
+        self._restore_periodic_flag()
+
+    @callback
+    def _restore_periodic_flag(self) -> None:
+        """Wait for the first conclusive schedule read before trusting saved intent."""
+        coordinator = self._coordinator
+        if self._pending_restore is None or coordinator.get_periodic_read_state(self._serial) == PERIODIC_READ_UNKNOWN:
+            return
+        value, self._pending_restore = self._pending_restore, None
+        if (
+            not coordinator.has_periodic_schedule_snapshot(self._serial)
+            or coordinator.recorded_schedule_flag(self._serial, self._coordinator_key) is not None
+            or self._serial not in coordinator.data
+        ):
+            return
         if self._coordinator_key == "gridCharge":
-            self._coordinator.set_periodic_enable_intent(
-                self._serial, grid_charge=value,
-            )
+            coordinator.set_periodic_enable_intent(self._serial, grid_charge=value)
         else:
-            self._coordinator.set_periodic_enable_intent(self._serial, ctr_dis=value)
+            coordinator.set_periodic_enable_intent(self._serial, ctr_dis=value)
+        coordinator._overlay_schedule_view(self._serial, coordinator.data[self._serial])
+        if coordinator.recorded_schedule_flags_enabled(self._serial) is not None:
+            # The diagnostic binary sensor may already have processed this poll.
+            # Notify after both switches restore, outside the current listener loop.
+            coordinator.hass.loop.call_soon(coordinator.async_update_listeners)
         _LOGGER.debug(
             "Restored periodic schedule flag %s=%s for %s",
             self._coordinator_key, value, self._serial,
@@ -195,13 +228,9 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         ):
             return False
         return (
-            self._coordinator.cloud_available
+            self._coordinator.inverter_cloud_available(self._serial)
             and self._coordinator.can_modify_time_controls(self._serial)
         )
-
-    @property
-    def name(self):
-        return f"{self._name}"
 
     @property
     def unique_id(self):

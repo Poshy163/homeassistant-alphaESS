@@ -37,22 +37,24 @@ CONF_FAST_SCAN_INTERVAL_SECONDS = "fast_scan_interval_seconds"
 CONF_ASSUME_SCHEDULE_FLAGS = "assume_schedule_flags_enabled"
 DEFAULT_FAST_SCAN_INTERVAL_SECONDS = 15
 MIN_API_CALL_INTERVAL_SECONDS = 10
-# AlphaESS documents 10 seconds as the minimum polling interval. Faster
-# polling can be rejected with 6053 and make otherwise healthy fields appear
-# missing when read errors are absorbed by the coordinator.
-
-# The working call spacing. Live-probed 2026-08-17 on the new server
-# (SN AL7011023030623): mixed and repeated reads at 0.5-5s spacing never
-# returned 6053, so calls run at this pace — otherwise a two-inverter full
-# poll takes minutes and app-side changes (like a work-mode switch) lag by
-# up to five. Any 6053 drops the session back to the documented
-# MIN_API_CALL_INTERVAL_SECONDS and retries that one call once.
+# Use the documented 10-second interval after a rate limit. Mixed reads
+# were previously accepted with 0.5–5 s gaps on one system. Count some
+# network time toward the one-second interval for distinct poll reads
+# only, retaining a quiet period even after a slow response.
 FAST_API_CALL_INTERVAL_SECONDS = 1
+MIN_POLL_READ_GAP_SECONDS = 0.5
+# Only the first live power read following timed setup discovery may
+# shorten these two limits. Regular reads and controls keep their pace.
+STARTUP_READ_INTERVAL_SECONDS = 0.6
+STARTUP_READ_GAP_SECONDS = 0.25
 
 # Debug logging writes every API response out in full. getOneDayPowerBySn can
 # run to thousands of samples, so long ones are capped rather than dropped.
 MAX_LOGGED_RESPONSE_CHARS = 4000
 RATE_LIMIT_CODE = 6053
+# A failed first refresh discards the coordinator. Keep the retry deadline
+# in memory per entry so an early setup retry cannot bypass the cooldown.
+DATA_RETRY_DEADLINES = f"{DOMAIN}_retry_deadlines"
 MIN_FAST_SCAN_INTERVAL_SECONDS = MIN_API_CALL_INTERVAL_SECONDS
 MAX_FAST_SCAN_INTERVAL_SECONDS = 300
 
@@ -68,6 +70,8 @@ CONF_INVERTER_MODEL = "inverter_model"
 CONF_EV_CHARGER_MODEL = "ev_charger_model"
 CONF_DISABLE_NOTIFICATIONS = "disable_notifications"
 CONF_CONTROL_PROFILE = "control_profile"
+CONF_TIME_ZONE = "time_zone"
+CONF_USE_HA_ENTITY_IDS = "use_ha_entity_ids"
 PROFILE_AUTOMATIC = "automatic"
 PROFILE_PRICE_BASED = "price_based"
 PROFILE_SELF_CONSUMPTION_PLUS = "self_consumption_plus"

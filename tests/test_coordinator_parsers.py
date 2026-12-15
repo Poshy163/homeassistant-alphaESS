@@ -184,7 +184,6 @@ class TestParsePowerData:
                 "ppvDetail": {"ppv1": 1500, "ppv2": 1500},
                 "pgridDetail": {"pmeterL1": -600, "pmeterL2": -600, "pmeterL3": -600},
             },
-            None,
         )
         assert data[AlphaESSNames.BatterySOC] == 88
         assert data[AlphaESSNames.Load] == 1200
@@ -193,16 +192,15 @@ class TestParsePowerData:
 
     def test_ev_connectors_only_when_present(self, parser):
         data = parser.parse_power_data(
-            {"pevDetail": {"ev1Power": 7000}}, None
+            {"pevDetail": {"ev1Power": 7000}}
         )
         assert data[AlphaESSNames.ElectricVehiclePowerOne] == 7000
         assert AlphaESSNames.ElectricVehiclePowerTwo not in data
 
-    def test_soc_fallback_from_one_day_power(self, parser):
-        data = parser.parse_power_data(
-            {"soc": 0}, [{"cbat": 42.5}]
-        )
-        assert data[AlphaESSNames.StateOfCharge] == 42.5
+    def test_instantaneous_zero_is_a_real_reading(self, parser):
+        data = parser.parse_power_data({"soc": 0})
+        assert data[AlphaESSNames.BatterySOC] == 0
+        assert AlphaESSNames.StateOfCharge not in data
 
 
 class TestParseEvData:

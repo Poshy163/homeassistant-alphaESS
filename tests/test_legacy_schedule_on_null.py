@@ -6,7 +6,6 @@ from unittest.mock import call
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 
-from custom_components.alphaess import _async_service_battery_charge
 from custom_components.alphaess.const import (
     CONF_CONTROL_PROFILE,
     CONF_SERIAL_NUMBER,
@@ -18,6 +17,7 @@ from custom_components.alphaess.const import (
 from custom_components.alphaess.coordinator import ScheduleConflictError, ScheduleWriteError
 from custom_components.alphaess.enums import AlphaESSNames
 from custom_components.alphaess.sensorlist import CHARGE_DISCHARGE_TIMES
+from custom_components.alphaess.services import _async_service_battery_charge
 from custom_components.alphaess.time import AlphaTime
 
 from .conftest import FakeEntry

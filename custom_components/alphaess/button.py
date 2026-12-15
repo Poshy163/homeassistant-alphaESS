@@ -20,7 +20,8 @@ from .coordinator import (
     ScheduleWriteUnknownError,
 )
 from .device import build_inverter_device_info
-from .entity import default_object_id
+from .discovery import charger_devices, discovery_platform
+from .entity import configure_entity_identity
 from .enums import AlphaESSNames
 from .sensorlist import EV_DISCHARGE_AND_CHARGE_BUTTONS, SUPPORT_DISCHARGE_AND_CHARGE_BUTTON_DESCRIPTIONS
 
@@ -43,7 +44,8 @@ async def create_persistent_notification(hass, message, title="Error"):
     )
 
 
-async def async_setup_entry(hass, entry, async_add_entities) -> None:
+@discovery_platform
+def async_setup_entry(hass, entry, async_add_entities) -> None:
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
     full_button_supported_states = {
@@ -74,15 +76,14 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
                     )
 
             # The charger's buttons live on its child device beneath this inverter
-            if (ev_device_info := coordinator.charger_device_info.get(serial)) is not None:
-                ev_charger = data[AlphaESSNames.evchargersn]
+            for ev_charger, ev_device_info, extra in charger_devices(coordinator, serial):
                 for description in EV_DISCHARGE_AND_CHARGE_BUTTONS:
                     inverter_buttons.append(
                         AlphaESSBatteryButton(
                             coordinator, entry, serial,
                             description,
                             ev_charger=True,
-                            ev_serial=ev_charger,
+                            ev_serial=ev_charger, extra=extra,
                             device_info=ev_device_info,
                             subentry=subentry,
                         )
@@ -97,20 +98,22 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
 class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
 
-    def __init__(self, coordinator, config, serial, key_supported_states, ev_charger=False, ev_serial=None, device_info=None, subentry=None):
+    def __init__(self, coordinator, config, serial, key_supported_states, ev_charger=False, ev_serial=None, extra=False, device_info=None, subentry=None):
         super().__init__(coordinator)
         self._serial = serial
         self._coordinator = coordinator
         self._name = key_supported_states.name
         self._key = key_supported_states.key
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        self._extra = extra
+        self._identity = f"{serial}_{ev_serial}" if extra else serial
+        configure_entity_identity(self, config, self._identity, self._name, ENTITY_ID_FORMAT)
         schedule_action_keys = {
             AlphaESSNames.ButtonApplySchedule,
             AlphaESSNames.ButtonDiscardSchedule,
             AlphaESSNames.ButtonRechargeConfig,
         }
         if not ev_charger and self._key not in schedule_action_keys:
-            self._movement_state = self.name.split()[-1]
+            self._movement_state = self._name.split()[-1]
 
         self._icon = key_supported_states.icon
         self._entity_category = key_supported_states.entity_category
@@ -429,13 +432,14 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
         serial_data = self._coordinator.data.get(self._serial)
         if serial_data is None:
             return False
-        if self._ev_serial is not None and serial_data.get(
-            AlphaESSNames.evchargersn
-        ) != self._ev_serial:
-            return False
+        if self._ev_serial is not None:
+            return self._coordinator.inverter_cloud_available(self._serial) and (
+                self._ev_serial in self._coordinator.extra_chargers.get(self._serial, {})
+                if self._extra else serial_data.get(AlphaESSNames.evchargersn) == self._ev_serial
+            )
         if self._key == AlphaESSNames.ButtonApplySchedule:
             return (
-                self._coordinator.cloud_available
+                self._coordinator.inverter_cloud_available(self._serial)
                 and self._coordinator.schedule_writes_allowed(self._serial)
                 and self._coordinator.has_schedule_draft(self._serial)
                 and not self._coordinator.is_schedule_apply_in_progress(self._serial)
@@ -445,29 +449,22 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
             # periodic schedule governs it could only fail, so report it as
             # unavailable there instead.
             return (
-                self._coordinator.cloud_available
+                self._coordinator.inverter_cloud_available(self._serial)
                 and self._coordinator.can_reset_schedule(self._serial)
             )
-        if getattr(self, "_movement_state", None) in ("Charge", "Discharge"):
-            # Duration buttons need a usable schedule store. The OpenAPI has
-            # no authoritative working-mode read with which to gate them.
-            return (
-                self._coordinator.cloud_available
-                and self._coordinator.can_modify_time_controls(self._serial)
-            )
-        return self._coordinator.cloud_available
+        # All remaining buttons are timed charge or discharge actions.
+        return (
+            self._coordinator.inverter_cloud_available(self._serial)
+            and self._coordinator.can_modify_time_controls(self._serial)
+        )
 
     @property
     def unique_id(self):
-        return f"{self._config.entry_id}_{self._serial} - {self._name}"
+        return f"{self._config.entry_id}_{self._identity} - {self._name}"
 
     @property
     def entity_category(self):
         return self._entity_category
-
-    @property
-    def name(self):
-        return f"{self._name}"
 
     @property
     def icon(self):

@@ -548,23 +548,26 @@ class TestNormalPolling:
         assert SERIAL in data
         assert coordinator._inverter_error_count[SERIAL] == 0
 
-    async def test_per_inverter_error_counted(self, make_coordinator, mock_api):
+    async def test_bad_summary_keeps_live_data(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
         _configure_success_api(mock_api)
         mock_api.getSumDataForCustomer.side_effect = ValueError("bad data")
 
         data = await coordinator._async_update_data()
-        assert coordinator._inverter_error_count[SERIAL] == 1
-        assert coordinator.cloud_available is False
-        assert data == {}
+        assert coordinator._inverter_error_count[SERIAL] == 0
+        assert coordinator.cloud_available is True
+        assert data[SERIAL][AlphaESSNames.BatterySOC] == 50
+        assert AlphaESSNames.TotalLoad not in data[SERIAL]
 
     async def test_per_inverter_non_401_response_error(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
         _configure_success_api(mock_api)
         mock_api.getSumDataForCustomer.side_effect = _response_error(500)
 
-        await coordinator._async_update_data()
-        assert coordinator._inverter_error_count[SERIAL] == 1
+        data = await coordinator._async_update_data()
+        assert coordinator._inverter_error_count[SERIAL] == 0
+        assert data[SERIAL][AlphaESSNames.SolarProduction] == 10.0
+        assert AlphaESSNames.TotalLoad not in data[SERIAL]
 
     async def test_401_raises_auth_failed(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
@@ -605,7 +608,7 @@ class TestNormalPolling:
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
         mock_api.getESSList.side_effect = TypeError("NoneType")
-        mock_api.getIPData.return_value = {
+        mock_api.async_get_local_data.return_value = {
             "status": {"devstatus": 1},
             "device_info": {"sn": "AL1234"},
         }
@@ -617,7 +620,7 @@ class TestNormalPolling:
     async def test_local_ip_fetch_during_normal_poll(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         _configure_success_api(mock_api)
-        mock_api.getIPData.return_value = {"status": {"devstatus": 1}}
+        mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
 
         data = await coordinator._async_update_data()
         assert data[SERIAL][AlphaESSNames.localIP] == "192.168.1.5"
@@ -642,7 +645,7 @@ class TestFetchInverterData:
         data = await coordinator._async_update_data()
         assert data[SERIAL][AlphaESSNames.evchargersn] == "EV9"
 
-    async def test_multiple_ev_chargers_use_first_and_report_count_once(
+    async def test_multiple_ev_chargers_by_serial_and_household_current(
         self, make_coordinator, mock_api, caplog
     ):
         coordinator = make_coordinator()
@@ -656,7 +659,7 @@ class TestFetchInverterData:
             {"evchargerSn": "EV1", "evchargerStatus": 1},
         ]
         mock_api.getEvChargerCurrentsBySn.return_value = {"currentsetting": 8}
-        caplog.set_level(logging.WARNING, logger=coordinator_module.__name__)
+        caplog.set_level(logging.INFO, logger=coordinator_module.__name__)
 
         first = await coordinator._async_update_data()
         second = await coordinator._async_update_data()
@@ -667,17 +670,13 @@ class TestFetchInverterData:
             assert data[SERIAL][AlphaESSNames.evchargercount] == 2
             assert data[SERIAL][AlphaESSNames.evchargerstatus] == 1
             assert data[SERIAL][AlphaESSNames.evchargerstatusraw] == 1
-        assert mock_api.getEvChargerStatusBySn.await_count == 2
-        assert all(
-            call.args == (SERIAL, "EV1")
-            for call in mock_api.getEvChargerStatusBySn.await_args_list
-        )
-        warnings = [
-            record
-            for record in caplog.records
-            if "returned 2 EV chargers" in record.getMessage()
-        ]
-        assert len(warnings) == 1
+        assert mock_api.getEvChargerStatusBySn.await_count == 4
+        assert {request.args for request in mock_api.getEvChargerStatusBySn.await_args_list} == {
+            (SERIAL, "EV1"), (SERIAL, "EV2")
+        }
+        assert coordinator.extra_chargers[SERIAL]["EV2"][AlphaESSNames.evchargerstatus] == 3
+        assert mock_api.getEvChargerCurrentsBySn.await_count == 2
+        assert caplog.text.count("Discovered 2 EV chargers") == 1
 
     async def test_ev_fetch_without_serial(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
@@ -762,22 +761,26 @@ class TestAltPolling:
         assert data == {}
         assert coordinator.cloud_available is False
 
-    async def test_full_poll_error_counted(self, make_coordinator, mock_api):
+    async def test_full_poll_bad_summary_keeps_live_data(self, make_coordinator, mock_api):
         coordinator = make_coordinator(alt=True)
         _configure_success_api(mock_api)
         mock_api.getSumDataForCustomer.side_effect = ValueError("bad")
 
-        await coordinator._async_update_data()
-        assert coordinator._inverter_error_count[SERIAL] == 1
-        assert coordinator.cloud_available is False
+        data = await coordinator._async_update_data()
+        assert coordinator._inverter_error_count[SERIAL] == 0
+        assert coordinator.cloud_available is True
+        assert data[SERIAL][AlphaESSNames.BatterySOC] == 50
+        assert AlphaESSNames.TotalLoad not in data[SERIAL]
 
     async def test_full_poll_non_401_response_error(self, make_coordinator, mock_api):
         coordinator = make_coordinator(alt=True)
         _configure_success_api(mock_api)
         mock_api.getSumDataForCustomer.side_effect = _response_error(503)
 
-        await coordinator._async_update_data()
-        assert coordinator._inverter_error_count[SERIAL] == 1
+        data = await coordinator._async_update_data()
+        assert coordinator._inverter_error_count[SERIAL] == 0
+        assert data[SERIAL][AlphaESSNames.SolarProduction] == 10.0
+        assert AlphaESSNames.TotalLoad not in data[SERIAL]
 
     async def test_full_poll_401_raises(self, make_coordinator, mock_api):
         coordinator = make_coordinator(alt=True)
@@ -937,7 +940,7 @@ class TestAltPolling:
         mock_api.getESSList.side_effect = aiohttp.ClientConnectorError(
             MagicMock(), OSError("no route")
         )
-        mock_api.getIPData.return_value = {"status": {"devstatus": 1}}
+        mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
 
         data = await coordinator._async_update_data()
         assert data[SERIAL][AlphaESSNames.localIP] == "192.168.1.5"
@@ -956,24 +959,24 @@ class TestLocalDataFetch:
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {}
         await coordinator._fetch_per_inverter_local_data()
-        mock_api.getIPData.assert_not_awaited()
+        mock_api.async_get_local_data.assert_not_awaited()
 
     async def test_skip_no_ip(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: None})
         coordinator.data = {SERIAL: {}}
         await coordinator._fetch_per_inverter_local_data()
-        mock_api.getIPData.assert_not_awaited()
+        mock_api.async_get_local_data.assert_not_awaited()
 
     async def test_skip_if_cloud_provided_local_ip(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {AlphaESSNames.localIP: "10.0.0.9"}}
         await coordinator._fetch_per_inverter_local_data()
-        mock_api.getIPData.assert_not_awaited()
+        mock_api.async_get_local_data.assert_not_awaited()
 
     async def test_fetch_success(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {}}
-        mock_api.getIPData.return_value = {"status": {"devstatus": 1}}
+        mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
 
         await coordinator._fetch_per_inverter_local_data()
         assert coordinator.data[SERIAL][AlphaESSNames.localIP] == "192.168.1.5"
@@ -982,7 +985,7 @@ class TestLocalDataFetch:
     async def test_fetch_empty_payload(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {}}
-        mock_api.getIPData.return_value = None
+        mock_api.async_get_local_data.return_value = None
 
         await coordinator._fetch_per_inverter_local_data()
         assert AlphaESSNames.localIP not in coordinator.data[SERIAL]
@@ -990,7 +993,7 @@ class TestLocalDataFetch:
     async def test_fetch_error_swallowed(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {}}
-        mock_api.getIPData.side_effect = OSError("down")
+        mock_api.async_get_local_data.side_effect = OSError("down")
 
         await coordinator._fetch_per_inverter_local_data()
         assert mock_api.ipaddress is None
@@ -1010,7 +1013,7 @@ class TestFallbackToLocal:
             SERIAL: {"Model": "SMILE5-INV", AlphaESSNames.TotalLoad: 5},
             SERIAL2: {"Model": "SMILE5-INV"},
         }
-        mock_api.getIPData.return_value = {"status": {"devstatus": 1}}
+        mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
 
         data = await coordinator._fallback_to_local_data()
         assert data[SERIAL]["Model"] == "SMILE5-INV"
@@ -1022,7 +1025,7 @@ class TestFallbackToLocal:
             ip_map={SERIAL: None, SERIAL2: "192.168.1.6"}
         )
         coordinator.data = {SERIAL2: {"Model": "X"}}
-        mock_api.getIPData.return_value = {"status": {"devstatus": 1}}
+        mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
 
         data = await coordinator._fallback_to_local_data()
         assert SERIAL not in data
@@ -1031,7 +1034,7 @@ class TestFallbackToLocal:
     async def test_empty_local_payload_keeps_model(self, make_coordinator, mock_api, empty_response):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
-        mock_api.getIPData.return_value = empty_response
+        mock_api.async_get_local_data.return_value = empty_response
 
         with pytest.raises(UpdateFailed):
             await coordinator._fallback_to_local_data()
@@ -1040,7 +1043,7 @@ class TestFallbackToLocal:
     async def test_local_error_keeps_model_and_raises(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
         coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
-        mock_api.getIPData.side_effect = OSError("down")
+        mock_api.async_get_local_data.side_effect = OSError("down")
 
         with pytest.raises(UpdateFailed):
             await coordinator._fallback_to_local_data(RuntimeError("original"))

@@ -118,6 +118,7 @@ _COMMON_DAILY_SENSORS: list[AlphaESSSensorDescription] = [
     AlphaESSSensorDescription(
         key=AlphaESSNames.PollTickCount,
         name="Poll Tick Count",
+        entity_registry_enabled_default=False,
         icon="mdi:counter",
         native_unit_of_measurement=None,
         state_class=None,
@@ -150,7 +151,7 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         icon="mdi:battery-arrow-up",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
+        state_class=SensorStateClass.TOTAL,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.SolarToGrid,
@@ -166,7 +167,7 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         icon="mdi:solar-power",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
+        state_class=SensorStateClass.TOTAL,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.TotalLoad,
@@ -554,7 +555,7 @@ LIMITED_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         icon="mdi:battery-arrow-up",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
+        state_class=SensorStateClass.TOTAL,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.TotalLoad,
@@ -1168,14 +1169,7 @@ LOCAL_IP_SYSTEM_SENSORS: list[AlphaESSSensorDescription] = [
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:signal-4g"
     ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.registerKey,
-        name="Register Key",
-        native_unit_of_measurement=None,
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:key"
-    ),
+
 ]
 
 EV_CHARGING_DETAILS: list[AlphaESSSensorDescription] = [

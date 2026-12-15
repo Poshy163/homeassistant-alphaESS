@@ -10,6 +10,7 @@ Home Assistant.
 from __future__ import annotations
 
 import re
+from datetime import date
 from enum import Enum
 from typing import Any
 
@@ -33,9 +34,7 @@ LOCAL_ENDPOINT = "getIPData"
 # Keys whose values identify a person or an account wherever they appear.
 # sysSn/evchargerSn are handled by the serial map instead, so a placeholder
 # keeps the relationship between records readable.
-TO_REDACT_RAW = frozenset(TO_REDACT_DATA) | frozenset(TO_REDACT_CONFIG) | frozenset({
-    "appId", "appSecret", "checkCode", "verificationCode",
-})
+TO_REDACT_RAW = frozenset(TO_REDACT_DATA) | TO_REDACT_CONFIG
 
 # The local dongle endpoints answer with the wifi credentials, the register
 # key and the dongle serial in the clear; these are their raw field names.
@@ -131,6 +130,8 @@ def _walk(value: Any, serial_map: dict[str, str]) -> Any:
         return [_walk(item, serial_map) for item in value]
     if isinstance(value, Enum):
         return _walk(value.value, serial_map)
+    if isinstance(value, date):
+        return value.isoformat()
     if isinstance(value, str):
         return _replace_serials(value, serial_map)
     return value

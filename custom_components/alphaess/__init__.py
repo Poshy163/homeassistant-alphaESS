@@ -3,34 +3,30 @@ from __future__ import annotations
 
 import ipaddress
 import logging
-from collections.abc import Mapping
 from datetime import timedelta
-from typing import Any
+from time import monotonic
 
 import aiohttp
 import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState, ConfigSubentry
-from homeassistant.core import (
-    HomeAssistant,
-    ServiceCall,
-    ServiceResponse,
-    SupportsResponse,
-)
+from homeassistant.config_entries import ConfigEntry, ConfigSubentry
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
-    HomeAssistantError,
-    ServiceValidationError,
 )
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.loader import async_get_integration
+from homeassistant.helpers.typing import ConfigType
 
-from alphaess import alphaess
 from alphaess.alphaess import AlphaESSApiError
 
+# All six platforms are mandatory and their Core dependencies are already
+# imported by entity.py. Import the small platform modules in Core's initial
+# import executor job to avoid queuing a second job at peak startup. Core
+# still owns platform setup, entity registration and unload.
+from . import binary_sensor, button, number, sensor, switch, time  # noqa: F401
+from .client import AlphaESSClient, AlphaESSRateLimited
 from .const import (
     AUTH_FAILURE_CODES,
     CONF_ALT_POLLING_MODE,
@@ -41,85 +37,39 @@ from .const import (
     CONF_IP_ADDRESS,
     CONF_SCAN_INTERVAL_SECONDS,
     CONF_SERIAL_NUMBER,
+    DATA_RETRY_DEADLINES,
     DEFAULT_FAST_SCAN_INTERVAL_SECONDS,
     DEFAULT_SCAN_INTERVAL_SECONDS,
     DOMAIN,
     MAX_FAST_SCAN_INTERVAL_SECONDS,
     MAX_SCAN_INTERVAL_SECONDS,
+    MIN_API_CALL_INTERVAL_SECONDS,
     MIN_FAST_SCAN_INTERVAL_SECONDS,
     MIN_SCAN_INTERVAL_SECONDS,
     PLATFORMS,
+    RATE_LIMIT_CODE,
     SUBENTRY_TYPE_EV_CHARGER,
     SUBENTRY_TYPE_INVERTER,
 )
 from .coordinator import AlphaESSDataUpdateCoordinator
 from .device import async_migrate_charger_devices
+from .discovery import async_watch_topology, restore_charger_order
+from .energy import async_load_time_zones, async_prepare_resets
 from .entity import default_object_id
 from .enums import AlphaESSNames
-from .snapshot import build_raw_snapshot
+from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
 
 type AlphaESSConfigEntry = ConfigEntry[AlphaESSDataUpdateCoordinator]
 
-def _api_time(value: Any) -> str:
-    """Normalise a service time to what the API accepts.
-
-    It wants zero-padded HH:mm on the quarter hour: "9:00" comes back as 6001,
-    and an off-grid minute is silently unusable. The time entities already round
-    the same way, so this only makes the services behave consistently.
-    """
-    parsed = cv.time(value)
-    minutes = round((parsed.hour * 60 + parsed.minute) / 15) * 15 % (24 * 60)
-    normalised = f"{minutes // 60:02d}:{minutes % 60:02d}"
-    if normalised != f"{parsed.hour:02d}:{parsed.minute:02d}":
-        _LOGGER.debug("Rounded service time %s to %s", value, normalised)
-    return normalised
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
-SERVICE_BATTERY_CHARGE_SCHEMA = vol.Schema(
-    {
-        vol.Required('serial'): cv.string,
-        vol.Required('enabled'): cv.boolean,
-        vol.Required('cp1start'): _api_time,
-        vol.Required('cp1end'): _api_time,
-        vol.Required('cp2start'): _api_time,
-        vol.Required('cp2end'): _api_time,
-        vol.Required('chargestopsoc'): vol.All(cv.positive_int, vol.Range(min=10, max=100)),
-        vol.Optional('cp1power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Optional('cp2power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
-    }
-)
-
-SERVICE_BATTERY_DISCHARGE_SCHEMA = vol.Schema(
-    {
-        vol.Required('serial'): cv.string,
-        vol.Required('enabled'): cv.boolean,
-        vol.Required('dp1start'): _api_time,
-        vol.Required('dp1end'): _api_time,
-        vol.Required('dp2start'): _api_time,
-        vol.Required('dp2end'): _api_time,
-        vol.Required('dischargecutoffsoc'): vol.All(cv.positive_int, vol.Range(min=10, max=100)),
-        vol.Optional('dp1power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Optional('dp2power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
-    }
-)
-
-SERVICE_EXPORT_RAW_SNAPSHOT = "export_raw_snapshot"
-SERVICE_SET_BACKUP_RESERVE = "set_backup_reserve"
-SERVICE_SET_BACKUP_RESERVE_SCHEMA = vol.Schema({
-    vol.Required("serial"): cv.string,
-    vol.Required("reserve"): vol.All(vol.Coerce(float), vol.Range(min=10, max=100)),
-})
-
-# Any one of these picks the entry; with a single loaded entry none is needed.
-SERVICE_EXPORT_RAW_SNAPSHOT_SCHEMA = vol.Schema(
-    {
-        vol.Optional("serial"): cv.string,
-        vol.Optional("config_entry_id"): cv.string,
-        vol.Optional("device_id"): cv.string,
-    }
-)
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register actions once, independently of account availability."""
+    async_setup_services(hass)
+    return True
 
 
 def _build_ip_address_map(entry: ConfigEntry) -> dict[str, str | None]:
@@ -173,7 +123,7 @@ _RENAMED_ENTITY_NAMES = {
 
 
 def _migrate_renamed_unique_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Move registry entries whose unique_id embeds a pre-0.9.0 name."""
+    """Migrate legacy names and retire the logger credential in place."""
     ent_reg = er.async_get(hass)
     prefix = f"{entry.entry_id}_"
     for entity_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
@@ -181,6 +131,14 @@ def _migrate_renamed_unique_ids(hass: HomeAssistant, entry: ConfigEntry) -> None
         if not uid or not uid.startswith(prefix) or " - " not in uid:
             continue
         serial, name = uid[len(prefix):].split(" - ", 1)
+        # Keep the retired credential's registry ID and history, but prevent
+        # Core restoring a permanent unavailable state after every restart.
+        if name == AlphaESSNames.registerKey.value and entity_entry.domain == "sensor":
+            if entity_entry.disabled_by is None:
+                ent_reg.async_update_entity(
+                    entity_entry.entity_id, disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+                )
+            continue
         new_name = _RENAMED_ENTITY_NAMES.get(name)
         if new_name is None:
             continue
@@ -275,11 +233,13 @@ def _cleanup_stale_ev_entities(
             continue
 
         ev_present = serial_data.get(AlphaESSNames.evchargersn) is not None
-        connector_one_present = serial_data.get(AlphaESSNames.ElectricVehiclePowerOne) is not None
+        has_power = serial_data.get(AlphaESSNames.pev) is not None or any(
+            serial_data.get(key) is not None for key in connector_name_to_key.values()
+        )
 
         should_remove = False
         if entity_name == AlphaESSNames.pev.value:
-            should_remove = (not ev_present) or (not connector_one_present)
+            should_remove = (not ev_present) or (not has_power)
         elif entity_name in connector_name_to_key:
             connector_key = connector_name_to_key[entity_name]
             should_remove = (not ev_present) or (serial_data.get(connector_key) is None)
@@ -339,157 +299,6 @@ def _migrate_devices_to_subentries(hass: HomeAssistant, entry: ConfigEntry) -> b
     return complete
 
 
-def _resolve_coordinator_for_serial(
-    hass: HomeAssistant, serial: str
-) -> AlphaESSDataUpdateCoordinator:
-    """Find the coordinator managing the given inverter serial.
-
-    Resolved at call time so services keep working across entry reloads.
-    """
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        coordinator = getattr(entry, "runtime_data", None)
-        if not isinstance(coordinator, AlphaESSDataUpdateCoordinator):
-            continue
-        if serial in (coordinator.data or {}):
-            return coordinator
-    raise HomeAssistantError(
-        f"No loaded AlphaESS config entry currently manages serial {serial}"
-    )
-
-
-async def _async_service_battery_charge(call: ServiceCall) -> None:
-    """Handle the setbatterycharge service."""
-    serial = call.data["serial"]
-    coordinator = _resolve_coordinator_for_serial(call.hass, serial)
-    try:
-        await coordinator.async_write_charge_config(
-            serial,
-            bat_high_cap=call.data["chargestopsoc"],
-            grid_charge=int(call.data["enabled"] is True),
-            times={
-                "timeChaf1": call.data["cp1start"], "timeChae1": call.data["cp1end"],
-                "timeChaf2": call.data["cp2start"], "timeChae2": call.data["cp2end"],
-            },
-            powers={
-                key: call.data[source]
-                for key, source in (
-                    ("chargePower1", "cp1power"),
-                    ("chargePower2", "cp2power"),
-                )
-                if source in call.data
-            },
-        )
-    except AlphaESSApiError as err:
-        raise HomeAssistantError(
-            f"AlphaESS rejected the charge settings for {serial}: {err}") from err
-
-
-async def _async_service_backup_reserve(call: ServiceCall) -> None:
-    """Set the Self-Consumption reserve independently of schedule entities."""
-    serial = call.data["serial"]
-    coordinator = _resolve_coordinator_for_serial(call.hass, serial)
-    await coordinator.async_set_backup_reserve(serial, call.data["reserve"])
-
-
-async def _async_service_battery_discharge(call: ServiceCall) -> None:
-    """Handle the setbatterydischarge service."""
-    serial = call.data["serial"]
-    coordinator = _resolve_coordinator_for_serial(call.hass, serial)
-    try:
-        await coordinator.async_write_discharge_config(
-            serial,
-            bat_use_cap=call.data["dischargecutoffsoc"],
-            ctr_dis=int(call.data["enabled"] is True),
-            times={
-                "timeDisf1": call.data["dp1start"], "timeDise1": call.data["dp1end"],
-                "timeDisf2": call.data["dp2start"], "timeDise2": call.data["dp2end"],
-            },
-            powers={
-                key: call.data[source]
-                for key, source in (
-                    ("chargePower1", "dp1power"),
-                    ("chargePower2", "dp2power"),
-                )
-                if source in call.data
-            },
-        )
-    except AlphaESSApiError as err:
-        raise HomeAssistantError(
-            f"AlphaESS rejected the discharge settings for {serial}: {err}") from err
-
-
-def _loaded_entries(hass: HomeAssistant) -> list[ConfigEntry]:
-    """Return the AlphaESS entries that currently carry a coordinator."""
-    return [
-        entry
-        for entry in hass.config_entries.async_entries(DOMAIN)
-        if isinstance(getattr(entry, "runtime_data", None), AlphaESSDataUpdateCoordinator)
-    ]
-
-
-def _resolve_entry_for_export(hass: HomeAssistant, data: Mapping[str, Any]) -> ConfigEntry:
-    """Pick the entry an export call addresses.
-
-    A serial is matched the way the schedule services match one; a
-    config_entry_id or device_id is looked up directly; with neither, the
-    sole loaded entry is used. Anything ambiguous is a validation error that
-    says what to pass, since a troubleshooting export must not guess.
-    """
-    entries = _loaded_entries(hass)
-
-    serial = data.get("serial")
-    if serial:
-        for entry in entries:
-            if serial in (entry.runtime_data.data or {}):
-                return entry
-        raise ServiceValidationError(
-            f"No loaded AlphaESS config entry currently manages serial {serial}"
-        )
-
-    entry_id = data.get("config_entry_id")
-    if entry_id:
-        entry = hass.config_entries.async_get_entry(entry_id)
-        if entry is None or entry.domain != DOMAIN or entry not in entries:
-            raise ServiceValidationError(
-                f"No loaded AlphaESS config entry has id {entry_id}"
-            )
-        return entry
-
-    device_id = data.get("device_id")
-    if device_id:
-        # Resolves a charger's child device as well as an inverter.
-        device, entry = dr.async_get_device_and_config_entry_for_domain(
-            hass, device_id, domain=DOMAIN,
-        )
-        if device is None:
-            raise ServiceValidationError(f"No device has id {device_id}")
-        if entry is not None and entry in entries:
-            return entry
-        raise ServiceValidationError(
-            f"Device {device_id} does not belong to a loaded AlphaESS config entry"
-        )
-
-    if len(entries) == 1:
-        return entries[0]
-    if not entries:
-        raise ServiceValidationError("No AlphaESS config entry is loaded")
-    raise ServiceValidationError(
-        "More than one AlphaESS config entry is loaded; pass serial, "
-        "config_entry_id or device_id to choose one"
-    )
-
-
-async def _async_service_export_raw_snapshot(call: ServiceCall) -> ServiceResponse:
-    """Handle export_raw_snapshot: the last API responses, identities removed."""
-    entry = _resolve_entry_for_export(call.hass, call.data)
-    try:
-        integration = await async_get_integration(call.hass, DOMAIN)
-        version = str(integration.version)
-    except Exception:  # noqa: BLE001 - the export must not fail on metadata
-        version = "unknown"
-    return build_raw_snapshot(entry, entry.runtime_data, version=version)
-
-
 async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> bool:
     """Set up Alpha ESS from a config entry."""
 
@@ -507,7 +316,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
     # every failure to None. That is the only way to tell an accepted schedule
     # write from a rejected one, since those endpoints answer with data: null
     # either way. Reads stay tolerant of it — see AlphaESSDataUpdateCoordinator._read.
-    client = alphaess.alphaess(
+    await async_load_time_zones(entry)
+    client = AlphaESSClient(
         entry.data["AppID"],
         entry.data["AppSecret"],
         session=async_get_clientsession(hass),
@@ -515,23 +325,44 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
         raise_on_error=True,
     )
 
-    # Call getESSList to initialise the API client and discover systems
-    # This is required before getdata() will work
+    # Core can retry setup early during startup. Never repeat discovery
+    # before a previous setup or coordinator's server-requested deadline.
+    deadlines = hass.data.setdefault(DATA_RETRY_DEADLINES, {})
+    if entry.entry_id in deadlines:
+        remaining = deadlines[entry.entry_id] - monotonic()
+        if remaining > 0:
+            raise ConfigEntryNotReady("AlphaESS rate limit", retry_after=remaining)
+        del deadlines[entry.entry_id]
+
+    # Distinguish a transport outage from an authoritative, empty account.
     try:
+        discovery_started = monotonic()
         ess_list = await client.getESSList()
+        discovery_completed = monotonic()
+        if not isinstance(ess_list, list) or not all(isinstance(row, dict) for row in ess_list):
+            raise ConfigEntryNotReady("Invalid AlphaESS discovery response")
     except AlphaESSApiError as err:
         # The API answered and refused. Bad credentials show up here as a
         # return code rather than an HTTP 401.
         if err.code in AUTH_FAILURE_CODES:
             raise ConfigEntryAuthFailed(
                 f"AlphaESS credentials rejected: {err}") from err
+        if err.code == RATE_LIMIT_CODE:
+            deadlines[entry.entry_id] = monotonic() + MIN_API_CALL_INTERVAL_SECONDS
+            raise ConfigEntryNotReady("AlphaESS rate limit", retry_after=MIN_API_CALL_INTERVAL_SECONDS) from err
         raise ConfigEntryNotReady(f"AlphaESS cloud API refused the request: {err}") from err
     except aiohttp.ClientResponseError as err:
         if err.status == 401:
             raise ConfigEntryAuthFailed("AlphaESS credentials rejected") from err
+        if err.status == 429:
+            delay = max(MIN_API_CALL_INTERVAL_SECONDS, AlphaESSRateLimited(err).retry_after)
+            deadlines[entry.entry_id] = monotonic() + delay
+            raise ConfigEntryNotReady("AlphaESS HTTP 429 rate limit", retry_after=delay) from None
         raise ConfigEntryNotReady(f"AlphaESS cloud API not reachable: {err}") from err
     except (aiohttp.ClientError, TimeoutError) as err:
-        raise ConfigEntryNotReady(f"AlphaESS cloud API not reachable: {err}") from err
+        if not any(ip_address_map.values()):
+            raise ConfigEntryNotReady(f"AlphaESS cloud API not reachable: {err}") from err
+        ess_list = None
 
     # If no subentries exist (e.g. after migration from v1), auto-create them
     if not _has_inverter_subentries(entry) and ess_list:
@@ -622,20 +453,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
     )
     # Reuse discovery for the first refresh. Repeating getESSList immediately
     # can trigger AlphaESS 6053 and leave setup with no entities.
-    _coordinator.set_prefetched_ess_list(ess_list)
+    _coordinator.enable_staged_startup(discovery_failed=ess_list is None)
+    restore_charger_order(hass, entry, _coordinator)
+    if ess_list is not None:
+        _coordinator.set_prefetched_ess_list(
+            ess_list, started_at=discovery_started, completed_at=discovery_completed,
+        )
     await _coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = _coordinator
+    async_prepare_resets(hass, entry)
 
-    # The first coordinator refresh determines whether the periodic schedule
-    # API is usable. Systems that return 6017 keep using only the legacy
-    # endpoints. Never fatal — a failure here just leaves it to be retried on
-    # the first write.
     # One-time cleanup: remove stale EV entities no longer supported by data.
     # Only run when cloud data is available; in local-fallback mode EV keys are
     # intentionally absent and we must not remove valid entities.
     cloud_available = getattr(_coordinator, "cloud_available", True)
-    if cloud_available and not entry.options.get("_ev_entity_cleanup_done", False):
+    if cloud_available and not _coordinator.startup_pending and not entry.options.get("_ev_entity_cleanup_done", False):
         _cleanup_stale_ev_entities(hass, entry, _coordinator)
         new_options = {**entry.options, "_ev_entity_cleanup_done": True}
         hass.config_entries.async_update_entry(entry, options=new_options)
@@ -656,10 +489,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
         hass, entry, _coordinator.data,
     )
 
-    # Idempotent: only matches unique_ids still carrying a pre-0.9.0 name.
+    # Preserve IDs and user preferences when migrating or retiring entities.
     _migrate_renamed_unique_ids(hass, entry)
 
+    async_watch_topology(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    if _coordinator.startup_pending:
+        entry.async_create_background_task(
+            hass, _coordinator.async_complete_startup(), "Alpha ESS deferred discovery"
+        )
 
     # One-time migration: rename entity IDs to serial-prefixed format.
     # Only runs once (when flag is set during config entry migration).
@@ -674,50 +513,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
     # No update listener: the options flow inherits OptionsFlowWithReload,
     # so HA reloads the entry automatically when options change.
 
-    # Register services (only once per domain); handlers resolve the
-    # owning client at call time so reloads don't leave stale references.
-    if not hass.services.has_service(DOMAIN, 'setbatterycharge'):
-        hass.services.async_register(
-            DOMAIN, 'setbatterycharge', _async_service_battery_charge,
-            SERVICE_BATTERY_CHARGE_SCHEMA)
-
-        hass.services.async_register(
-            DOMAIN, 'setbatterydischarge', _async_service_battery_discharge,
-            SERVICE_BATTERY_DISCHARGE_SCHEMA)
-
-        hass.services.async_register(
-            DOMAIN, SERVICE_SET_BACKUP_RESERVE, _async_service_backup_reserve,
-            SERVICE_SET_BACKUP_RESERVE_SCHEMA)
-
-        hass.services.async_register(
-            DOMAIN, SERVICE_EXPORT_RAW_SNAPSHOT,
-            _async_service_export_raw_snapshot,
-            SERVICE_EXPORT_RAW_SNAPSHOT_SCHEMA,
-            supports_response=SupportsResponse.ONLY,
-        )
-
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> bool:
     """Unload a config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-
-    if unload_ok:
-        # Remove domain services when the last loaded entry is unloaded
-        remaining = [
-            other
-            for other in hass.config_entries.async_entries(DOMAIN)
-            if other.entry_id != entry.entry_id
-            and other.state is ConfigEntryState.LOADED
-        ]
-        if not remaining:
-            hass.services.async_remove(DOMAIN, 'setbatterycharge')
-            hass.services.async_remove(DOMAIN, 'setbatterydischarge')
-            hass.services.async_remove(DOMAIN, SERVICE_EXPORT_RAW_SNAPSHOT)
-            hass.services.async_remove(DOMAIN, SERVICE_SET_BACKUP_RESERVE)
-
-    return unload_ok
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
 
 async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:

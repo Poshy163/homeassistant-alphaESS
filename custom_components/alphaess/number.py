@@ -4,18 +4,21 @@ from homeassistant.components.number import ENTITY_ID_FORMAT, NumberEntity, Numb
 from homeassistant.const import PERCENTAGE, EntityCategory
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from alphaess.alphaess import AlphaESSApiError
 
 from .const import (
     CONF_SERIAL_NUMBER,
+    DOMAIN,
     INVERTER_SETTING_BLACKLIST,
     SUBENTRY_TYPE_INVERTER,
 )
 from .coordinator import AlphaESSDataUpdateCoordinator, describe_api_error
 from .device import build_inverter_device_info
-from .entity import default_object_id
+from .discovery import discovery_platform
+from .entity import configure_entity_identity
 from .enums import AlphaESSNames
 from .sensorlist import DISCHARGE_AND_CHARGE_NUMBERS, EV_CHARGER_NUMBERS
 
@@ -44,9 +47,16 @@ _NUMBER_SETTING_KEYS = {
 
 # Serialize value writes; the AlphaESS API rate-limits config writes.
 PARALLEL_UPDATES = 1
+_BACKUP_RESERVE_NAME = "Battery Backup Reserve"
 
 
-async def async_setup_entry(hass, entry, async_add_entities) -> None:
+def _reserve_unique_id(entry, serial: str) -> str:
+    """Preserve the registry ID across profile changes and user renames."""
+    return f"{entry.entry_id}_{serial} - {_BACKUP_RESERVE_NAME}"
+
+
+@discovery_platform
+def async_setup_entry(hass, entry, async_add_entities) -> None:
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
     full_number_supported_states = {
@@ -65,7 +75,11 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
 
             number_entities: list[NumberEntity] = []
 
-            if coordinator.reserve_enabled(serial):
+            # Keep an existing reserve number attached when the user switches
+            # profiles. It becomes unavailable and retains its history and ID.
+            if coordinator.reserve_enabled(serial) or er.async_get(hass).async_get_entity_id(
+                "number", DOMAIN, _reserve_unique_id(entry, serial)
+            ):
                 number_entities.append(AlphaBackupReserveNumber(coordinator, serial, entry, inverter_device_info))
             if model not in INVERTER_SETTING_BLACKLIST:
                 for description in full_number_supported_states:
@@ -110,7 +124,7 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
         self._native_unit_of_measurement = full_number_supported_states.native_unit_of_measurement
         self._icon = full_number_supported_states.icon
         self._name = full_number_supported_states.name
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
         self._attr_native_min_value = full_number_supported_states.native_min_value
         self._attr_native_max_value = full_number_supported_states.native_max_value
         self._attr_native_step = full_number_supported_states.native_step
@@ -224,21 +238,17 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
             return False
         if self.key in _PERIODIC_POWER_KEYS:
             return (
-                self._coordinator.cloud_available
+                self._coordinator.inverter_cloud_available(self._serial)
                 and self._coordinator.is_periodic_schedule_readable(self._serial)
             )
         return (
-            self._coordinator.cloud_available
+            self._coordinator.inverter_cloud_available(self._serial)
             and self._coordinator.can_modify_time_controls(self._serial)
         )
 
     @property
     def native_value(self):
         return self._attr_native_value
-
-    @property
-    def name(self):
-        return f"{self._name}"
 
     @property
     def mode(self) -> NumberMode:
@@ -264,7 +274,6 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
 class AlphaBackupReserveNumber(CoordinatorEntity, NumberEntity):
     """The inverter's legacy reserve in owner-confirmed Self-Consumption mode."""
 
-    _attr_name = "Battery Backup Reserve"
     _attr_icon = "mdi:battery-lock"
     _attr_native_min_value = 10
     _attr_native_max_value = 100
@@ -275,9 +284,9 @@ class AlphaBackupReserveNumber(CoordinatorEntity, NumberEntity):
     def __init__(self, coordinator, serial, entry, device_info):
         super().__init__(coordinator)
         self._serial = serial
-        self._attr_unique_id = f"{entry.entry_id}_{serial} - Battery Backup Reserve"
+        self._attr_unique_id = _reserve_unique_id(entry, serial)
         self._attr_device_info = device_info
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._attr_name))
+        configure_entity_identity(self, entry, serial, _BACKUP_RESERVE_NAME, ENTITY_ID_FORMAT)
 
     @property
     def native_value(self) -> float | None:
@@ -285,7 +294,12 @@ class AlphaBackupReserveNumber(CoordinatorEntity, NumberEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and self.coordinator.cloud_available and self.native_value is not None
+        return (
+            super().available
+            and self.coordinator.reserve_enabled(self._serial)
+            and self.coordinator.inverter_cloud_available(self._serial)
+            and self.native_value is not None
+        )
 
     async def async_set_native_value(self, value: float) -> None:
         await self.coordinator.async_set_backup_reserve(self._serial, value)
@@ -304,7 +318,7 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
         self._name = description.name
         self._icon = description.icon
         self._entity_category = description.entity_category
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
         self._attr_native_min_value = description.native_min_value
         self._attr_native_max_value = description.native_max_value
         self._attr_native_step = description.native_step
@@ -347,13 +361,9 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
         if not self.coordinator.last_update_success or serial_data is None:
             return False
         return (
-            self._coordinator.cloud_available
+            self._coordinator.inverter_cloud_available(self._serial)
             and serial_data.get(AlphaESSNames.evchargersn) == self._ev_serial
         )
-
-    @property
-    def name(self):
-        return f"{self._name}"
 
     @property
     def native_unit_of_measurement(self):

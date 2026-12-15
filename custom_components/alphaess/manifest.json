@@ -11,6 +11,7 @@
     "@Poshy163"
   ],
   "config_flow": true,
+  "connectivity": ["cloud", "network"],
   "documentation": "https://github.com/CharlesGillanders/homeassistant-alphaESS",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
@@ -19,5 +20,5 @@
   "requirements": [
     "alphaessopenapi==0.0.21"
   ],
-  "version": "0.9.1"
+  "version": "0.11.6"
 }

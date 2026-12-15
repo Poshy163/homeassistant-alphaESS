@@ -4,14 +4,14 @@ from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
 
-from custom_components.alphaess import _resolve_entry_for_export, binary_sensor, button, number, sensor
+from custom_components.alphaess import binary_sensor, button, number, sensor
 from custom_components.alphaess.const import (
     CONF_EV_CHARGER_MODEL,
     CONF_PARENT_INVERTER,
@@ -25,6 +25,7 @@ from custom_components.alphaess.device import (
     build_inverter_device_info,
 )
 from custom_components.alphaess.enums import AlphaESSNames
+from custom_components.alphaess.services import _resolve_entry_for_export
 
 SERIAL = "AL1000021000123"
 EV_SERIAL = "EV123"
@@ -55,7 +56,7 @@ def _entry(account, subentries):
     return ConfigEntry(
         data={}, discovery_keys=MappingProxyType({}), domain=DOMAIN,
         minor_version=1, options={}, source="user", title=account,
-        unique_id=account, version=2, subentries_data=subentries,
+        unique_id=account, version=2, subentries_data=subentries, state=ConfigEntryState.LOADED,
     )
 
 

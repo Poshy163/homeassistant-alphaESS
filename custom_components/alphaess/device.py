@@ -64,7 +64,9 @@ def async_migrate_charger_devices(
     hass: HomeAssistant,
     entry: ConfigEntry,
     data: dict[str, dict],
-) -> dict[str, ChildDeviceInfo]:
+    *,
+    extra: dict[str, dict[str, dict]] | None = None,
+) -> dict[str | tuple[str, str], ChildDeviceInfo]:
     """Nest each charger beneath its inverter, keeping device and entity identities.
 
     Returns the charger's device info keyed by the inverter serial it is
@@ -76,9 +78,9 @@ def async_migrate_charger_devices(
     parents: dict[str, set[str]] = {}
     charger_serials: dict[str, str] = {}
     charger_models: dict[str, str] = {}
-    data_serials: dict[str, str] = {}
+    data_serials: dict[str, str | tuple[str, str]] = {}
     legacy_subentry_ids: dict[str, set[str]] = {}
-    nested: dict[str, ChildDeviceInfo] = {}
+    nested: dict[str | tuple[str, str], ChildDeviceInfo] = {}
 
     def _defer(key: str, reason: str) -> None:
         # Name the charger: one HA instance can hold several accounts. Not the
@@ -110,6 +112,15 @@ def async_migrate_charger_devices(
             parents.setdefault(key, set()).add(serial.upper())
             charger_serials[key] = ev_serial
             data_serials[key] = serial
+            if model := _known_charger_model(values.get(AlphaESSNames.evchargermodel)):
+                charger_models[key] = model
+
+    for serial, chargers in (extra or {}).items():
+        for ev_serial, values in chargers.items():
+            key = ev_serial.upper()
+            parents.setdefault(key, set()).add(serial.upper())
+            charger_serials[key] = ev_serial
+            data_serials[key] = (serial, ev_serial)
             if model := _known_charger_model(values.get(AlphaESSNames.evchargermodel)):
                 charger_models[key] = model
 

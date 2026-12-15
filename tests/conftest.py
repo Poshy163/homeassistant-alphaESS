@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import homeassistant  # noqa: F401 - initialize Probatio's voluptuous alias before the API client
 import pytest
-from alphaess.alphaess import alphaess as AlphaESSApiClient
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import ChildDeviceInfo
 
+from custom_components.alphaess.client import AlphaESSClient
 from custom_components.alphaess.coordinator import AlphaESSDataUpdateCoordinator
 
 # What setup's charger migration hands the platforms for a nested charger.
@@ -29,7 +31,7 @@ class FakeEntry:
         self.subentries = subentries or {}
         self.runtime_data = None
         self.version = 2
-        self.state = None
+        self.state = ConfigEntryState.LOADED
         self.add_update_listener = MagicMock(return_value=MagicMock())
         self.async_on_unload = MagicMock()
 
@@ -52,6 +54,7 @@ def mock_hass():
     """Return a MagicMock standing in for HomeAssistant."""
     hass = MagicMock()
     hass.config.currency = "USD"
+    er.async_get(hass).async_get_entity_id.return_value = None
     hass.services.async_call = AsyncMock()
     hass.config_entries.async_forward_entry_setups = AsyncMock()
     hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
@@ -61,8 +64,8 @@ def mock_hass():
 
 @pytest.fixture
 def mock_api():
-    """Return a signature-checked mock of the pinned upstream client."""
-    api = create_autospec(AlphaESSApiClient, instance=True)
+    """Return a signature-checked mock of the integration's client."""
+    api = create_autospec(AlphaESSClient, instance=True)
     api.ipaddress = None
     for method in (
         "getESSList",
@@ -76,6 +79,7 @@ def mock_api():
         "getEvChargerStatusBySn",
         "getEvChargerCurrentsBySn",
         "getIPData",
+        "async_get_local_data",
         "updateChargeConfigInfo",
         "updateDisChargeConfigInfo",
         "getTimeChargeBySn",

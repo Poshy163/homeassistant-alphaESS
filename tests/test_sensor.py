@@ -280,7 +280,7 @@ class TestSensorEntity:
         }
         assert sensor.available is True
 
-    def test_available_pev_requires_connector_one(self, make_coordinator):
+    def test_aggregate_ev_power_can_exist_without_connector_one(self, make_coordinator):
         coordinator = make_coordinator()
         coordinator.last_update_success = True
         coordinator.data = {
@@ -291,7 +291,7 @@ class TestSensorEntity:
             }
         }
         sensor = _make_sensor(coordinator, AlphaESSNames.pev)
-        assert sensor.available is False
+        assert sensor.available is True
 
     def test_available_connector_power(self, make_coordinator):
         coordinator = make_coordinator()

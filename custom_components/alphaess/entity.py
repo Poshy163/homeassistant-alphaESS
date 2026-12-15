@@ -10,18 +10,38 @@ from homeassistant.components.number import NumberEntityDescription
 from homeassistant.components.sensor import SensorEntityDescription
 from homeassistant.components.switch import SwitchEntityDescription
 from homeassistant.components.time import TimeEntityDescription
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.entity import Entity
 from homeassistant.util import slugify
+
+from .const import CONF_USE_HA_ENTITY_IDS
 
 
 def default_object_id(serial: str, name: str) -> str:
     """Return the object ID of the documented entity ID, ``<serial>_<name>``.
 
-    Left to itself, Core builds a new entity's ID from its area and device
-    names too, which puts the serial in twice. Entities set
-    ``<domain>.<serial>_<name>`` themselves instead; one that is already
-    registered keeps the ID it has.
+    Compatibility mode supplies
+    ``<domain>.<serial>_<name>`` for new entities. Existing registry
+    entries retain their current IDs.
     """
     return slugify(f"{serial} {name}")
+
+
+def configure_entity_identity(
+    entity: Entity, entry: ConfigEntry, serial: str, name: str, entity_id_format: str,
+) -> None:
+    """Choose defaults for new entities without changing their registry identity.
+
+    Native naming leaves the ID unset so Core can use the translated entity
+    name and device context. Both modes keep the historical unique ID, which
+    gives registered entities precedence over these defaults on every reload.
+    """
+    if entry.options.get(CONF_USE_HA_ENTITY_IDS, False):
+        entity._attr_has_entity_name = True
+        entity._attr_translation_key = slugify(name)
+    else:
+        entity._attr_name = name
+        entity.entity_id = entity_id_format.format(default_object_id(serial, name))
 
 
 @dataclass(frozen=True)

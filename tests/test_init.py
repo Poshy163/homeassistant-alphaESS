@@ -12,19 +12,21 @@ from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
     HomeAssistantError,
+    ServiceValidationError,
 )
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 import custom_components.alphaess as init_mod
+import custom_components.alphaess.services as services
 from custom_components.alphaess import (
     _cleanup_stale_ev_entities,
     _has_inverter_subentries,
     _migrate_devices_to_subentries,
     _migrate_entity_ids,
-    _resolve_coordinator_for_serial,
     async_migrate_entry,
+    async_setup,
     async_setup_entry,
     async_unload_entry,
 )
@@ -39,6 +41,7 @@ from custom_components.alphaess.const import (
     SUBENTRY_TYPE_INVERTER,
 )
 from custom_components.alphaess.enums import AlphaESSNames
+from custom_components.alphaess.services import _resolve_coordinator_for_serial
 
 from .conftest import FakeEntry
 
@@ -502,17 +505,62 @@ class TestResolveCoordinator:
 
 
 class TestServices:
+    async def test_actions_registered_without_a_loaded_account(self, mock_hass):
+        assert await async_setup(mock_hass, {}) is True
+        registered = mock_hass.services.async_register.call_args_list
+        assert {(call.args[0], call.args[1]) for call in registered} == {
+            (DOMAIN, "setbatterycharge"), (DOMAIN, "setbatterydischarge"),
+            (DOMAIN, "set_backup_reserve"), (DOMAIN, "export_raw_snapshot"),
+        }
+        assert mock_hass.services.async_register.call_count == 4
+        export_registration = mock_hass.services.async_register.call_args_list[-1]
+        assert export_registration.args[1] == "export_raw_snapshot"
+        assert export_registration.kwargs["supports_response"] is SupportsResponse.ONLY
+
+    @pytest.mark.parametrize("state", [ConfigEntryState.SETUP_RETRY, ConfigEntryState.NOT_LOADED])
+    def test_ignores_unloaded_entry_even_with_runtime_data(self, mock_hass, make_coordinator, state):
+        entry = FakeEntry()
+        entry.state = state
+        entry.runtime_data = make_coordinator()
+        entry.runtime_data.data = {SERIAL: {}}
+        mock_hass.config_entries.async_entries.return_value = [entry]
+        with pytest.raises(ServiceValidationError, match="No loaded"):
+            _resolve_coordinator_for_serial(mock_hass, SERIAL)
+
+    def test_duplicate_serial_does_not_select_the_first_account(self, mock_hass, make_coordinator):
+        accounts = [FakeEntry(entry_id="one"), FakeEntry(entry_id="two")]
+        for entry in accounts:
+            entry.runtime_data = make_coordinator()
+            entry.runtime_data.data = {SERIAL: {}}
+        mock_hass.config_entries.async_entries.return_value = accounts
+        with pytest.raises(ServiceValidationError, match="More than one"):
+            _resolve_coordinator_for_serial(mock_hass, SERIAL)
+        with pytest.raises(ServiceValidationError, match="More than one"):
+            services._resolve_entry_for_export(mock_hass, {"serial": SERIAL})
+
+    def test_snapshot_selectors_must_agree(self, mock_hass, make_coordinator):
+        first, second = FakeEntry(entry_id="one"), FakeEntry(entry_id="two")
+        first.runtime_data = make_coordinator()
+        first.runtime_data.data = {SERIAL: {}}
+        second.runtime_data = make_coordinator()
+        mock_hass.config_entries.async_entries.return_value = [first, second]
+        mock_hass.config_entries.async_get_entry.return_value = second
+        with pytest.raises(ServiceValidationError, match="different"):
+            services._resolve_entry_for_export(mock_hass, {"serial": SERIAL, "config_entry_id": "two"})
+        mock_hass.config_entries.async_get_entry.return_value = first
+        assert services._resolve_entry_for_export(mock_hass, {"serial": SERIAL, "config_entry_id": "one"}) is first
+
     @pytest.mark.parametrize("soc", (10, 100))
     @pytest.mark.parametrize(
         ("schema", "data_factory", "field"),
         (
             (
-                init_mod.SERVICE_BATTERY_CHARGE_SCHEMA,
+                services.SERVICE_BATTERY_CHARGE_SCHEMA,
                 _charge_service_data,
                 "chargestopsoc",
             ),
             (
-                init_mod.SERVICE_BATTERY_DISCHARGE_SCHEMA,
+                services.SERVICE_BATTERY_DISCHARGE_SCHEMA,
                 _discharge_service_data,
                 "dischargecutoffsoc",
             ),
@@ -527,8 +575,8 @@ class TestServices:
     @pytest.mark.parametrize(
         ("schema", "data_factory"),
         (
-            (init_mod.SERVICE_BATTERY_CHARGE_SCHEMA, _charge_service_data),
-            (init_mod.SERVICE_BATTERY_DISCHARGE_SCHEMA, _discharge_service_data),
+            (services.SERVICE_BATTERY_CHARGE_SCHEMA, _charge_service_data),
+            (services.SERVICE_BATTERY_DISCHARGE_SCHEMA, _discharge_service_data),
         ),
     )
     def test_battery_soc_schema_rejects_outside_10_to_100(
@@ -548,7 +596,7 @@ class TestServices:
         call = SimpleNamespace(hass=mock_hass, data=_charge_service_data(90))
 
         with pytest.raises(HomeAssistantError) as exc_info:
-            await init_mod._async_service_battery_charge(call)
+            await services._async_service_battery_charge(call)
 
         assert SERIAL in str(exc_info.value)
         mock_api.setTimeChargeBySn.assert_not_awaited()
@@ -571,7 +619,7 @@ class TestServices:
                 "cp1power": 3200,
             },
         )
-        await init_mod._async_service_battery_charge(call)
+        await services._async_service_battery_charge(call)
 
         mock_api.getTimeChargeBySn.assert_awaited_once_with(SERIAL)
         periodic_write = mock_api.setTimeChargeBySn.await_args.kwargs
@@ -605,7 +653,7 @@ class TestServices:
                 "dp1power": 2600,
             },
         )
-        await init_mod._async_service_battery_discharge(call)
+        await services._async_service_battery_discharge(call)
 
         mock_api.getTimeChargeBySn.assert_awaited_once_with(SERIAL)
         periodic_write = mock_api.setTimeChargeBySn.await_args.kwargs
@@ -624,15 +672,13 @@ class TestServices:
 
 
 class TestUnloadAndListener:
-    async def test_unload_removes_services_when_last(self, mock_hass):
+    async def test_unload_keeps_services_when_last(self, mock_hass):
         entry = FakeEntry()
         mock_hass.config_entries.async_unload_platforms.return_value = True
         mock_hass.config_entries.async_entries.return_value = [entry]
 
         assert await async_unload_entry(mock_hass, entry) is True
-        assert mock_hass.services.async_remove.call_count == 4
-        removed = {call.args[1] for call in mock_hass.services.async_remove.call_args_list}
-        assert removed == {"setbatterycharge", "setbatterydischarge", "export_raw_snapshot", "set_backup_reserve"}
+        mock_hass.services.async_remove.assert_not_called()
 
     async def test_unload_keeps_services_when_others_loaded(self, mock_hass):
         entry = FakeEntry(entry_id="one")
@@ -706,9 +752,15 @@ class FakeCoordinator:
         self.fast_scan_interval = fast_scan_interval
         self.data = dict(type(self).next_data)
         self.cloud_available = type(self).next_cloud_available
+        self.enable_staged_startup = MagicMock()
+        self.defers_currency = MagicMock(return_value=False)
+        self.startup_pending = False
+        self.primary_chargers = {}
+        self.extra_chargers = {}
+        self.async_add_listener = MagicMock()
         self._prefetched_ess_list = None
 
-        def set_prefetched_ess_list(units):
+        def set_prefetched_ess_list(units, *, started_at, completed_at):
             self._prefetched_ess_list = units
 
         self.set_prefetched_ess_list = MagicMock(side_effect=set_prefetched_ess_list)
@@ -728,7 +780,7 @@ def setup_env(monkeypatch, mock_hass, mock_api):
     FakeCoordinator.next_cloud_available = True
 
     monkeypatch.setattr(
-        init_mod.alphaess, "alphaess", MagicMock(return_value=mock_api)
+        init_mod, "AlphaESSClient", MagicMock(return_value=mock_api)
     )
     monkeypatch.setattr(
         init_mod, "async_get_clientsession", MagicMock(return_value=MagicMock())
@@ -743,7 +795,8 @@ def setup_env(monkeypatch, mock_hass, mock_api):
 
 
 class TestAsyncSetupEntry:
-    async def test_basic_setup(self, setup_env):
+    async def test_basic_setup(self, setup_env, monkeypatch):
+        monkeypatch.setattr(init_mod, "monotonic", MagicMock(side_effect=[10.0, 10.36]))
         mock_hass, mock_api = setup_env
         sub = _inverter_subentry(ip="192.168.1.9")
         entry = FakeEntry(subentries={sub.subentry_id: sub})
@@ -755,11 +808,13 @@ class TestAsyncSetupEntry:
         assert entry.runtime_data is coordinator
         assert coordinator.ip_address_map == {SERIAL: "192.168.1.9"}
         assert coordinator._prefetched_ess_list is discovered
-        coordinator.set_prefetched_ess_list.assert_called_once_with(discovered)
+        coordinator.set_prefetched_ess_list.assert_called_once_with(
+            discovered, started_at=10.0, completed_at=10.36,
+        )
         coordinator.async_config_entry_first_refresh.assert_awaited_once()
         coordinator.async_probe_periodic_readable.assert_not_awaited()
         mock_api.getESSList.assert_awaited_once_with()
-        init_mod.alphaess.alphaess.assert_called_once_with(
+        init_mod.AlphaESSClient.assert_called_once_with(
             "app-id",
             "app-secret",
             session=init_mod.async_get_clientsession.return_value,
@@ -767,10 +822,7 @@ class TestAsyncSetupEntry:
             raise_on_error=True,
         )
         mock_hass.config_entries.async_forward_entry_setups.assert_awaited_once()
-        assert mock_hass.services.async_register.call_count == 4
-        export_registration = mock_hass.services.async_register.call_args_list[-1]
-        assert export_registration.args[1] == "export_raw_snapshot"
-        assert export_registration.kwargs["supports_response"] is SupportsResponse.ONLY
+        mock_hass.services.async_register.assert_not_called()
         # Off unless the user turns it on: the default must stay fail-closed.
         assert coordinator.assume_schedule_flags_enabled is False
         # EV cleanup flag stored
@@ -820,6 +872,31 @@ class TestAsyncSetupEntry:
         mock_api.getESSList.side_effect = _api_error(6042)
         with pytest.raises(ConfigEntryNotReady):
             await async_setup_entry(mock_hass, FakeEntry())
+
+    @pytest.mark.parametrize(("status", "delay"), [(429, 45), (6053, 10)])
+    async def test_discovery_rate_limit_survives_early_setup_retry(self, setup_env, monkeypatch, status, delay):
+        mock_hass, mock_api = setup_env
+        entry = FakeEntry()
+        deadlines = {}
+        mock_hass.data.setdefault.return_value = deadlines
+        now = 50.0
+        monkeypatch.setattr(init_mod, "monotonic", lambda: now)
+        error = _api_error(status) if status == 6053 else _response_error(status)
+        if status == 429:
+            error.headers = {"Retry-After": "45"}
+        mock_api.getESSList.side_effect = [error, [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]]
+        with pytest.raises(ConfigEntryNotReady) as caught:
+            await async_setup_entry(mock_hass, entry)
+        assert caught.value.retry_after == delay
+        now += 3
+        with pytest.raises(ConfigEntryNotReady) as caught:
+            await async_setup_entry(mock_hass, entry)
+        assert caught.value.retry_after == delay - 3
+        mock_api.getESSList.assert_awaited_once()
+        now += delay - 3
+        assert await async_setup_entry(mock_hass, entry)
+        assert mock_api.getESSList.await_count == 2
+        assert not deadlines
 
     async def test_response_error_raises_not_ready(self, setup_env):
         mock_hass, mock_api = setup_env
@@ -903,7 +980,7 @@ class TestAsyncSetupEntry:
 
         migration.assert_called_once_with(mock_hass, entry)
         assert entry.options["_needs_device_cleanup"] is True
-        mock_hass.config_entries.async_update_entry.assert_not_called()
+        assert all("options" not in call.kwargs for call in mock_hass.config_entries.async_update_entry.call_args_list)
 
     async def test_charger_migration_precedes_platforms_without_creating_ev_subentries(
         self, setup_env, monkeypatch,
@@ -1002,6 +1079,19 @@ class TestMigrateRenamedUniqueIds:
         )
         init_mod._migrate_renamed_unique_ids(MagicMock(), FakeEntry())
         return ent_reg
+
+    @pytest.mark.parametrize("previous", [None, er.RegistryEntryDisabler.USER, er.RegistryEntryDisabler.INTEGRATION])
+    def test_retired_register_key_preserves_registry_and_user_choices(self, monkeypatch, previous):
+        key = FakeRegistryEntry(f"test_entry_{SERIAL} - Register Key", "sensor.renamed_key")
+        key.disabled_by = previous
+        registry = self._run(monkeypatch, [key])
+        registry.async_remove.assert_not_called()
+        if previous is None:
+            registry.async_update_entity.assert_called_once_with(
+                "sensor.renamed_key", disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+            )
+        else:
+            registry.async_update_entity.assert_not_called()
 
     def test_renamed_entities_migrate_unique_id(self, monkeypatch):
         entities = [

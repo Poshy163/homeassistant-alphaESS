@@ -17,7 +17,7 @@ from homeassistant.config_entries import ConfigSubentry
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 
-import custom_components.alphaess as init_mod
+import custom_components.alphaess.services as services
 from custom_components.alphaess.const import (
     CONF_ASSUME_SCHEDULE_FLAGS,
     CONF_EV_CHARGER_MODEL,
@@ -205,7 +205,7 @@ class TestTheGateRetainsEveryAnswer:
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.9"})
         coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
         dongle = {"status": {"connssid": "Home"}, "device_info": {"sw": "1.2"}}
-        mock_api.getIPData.return_value = dongle
+        mock_api.async_get_local_data.return_value = dongle
 
         await coordinator._fetch_per_inverter_local_data()
         record = coordinator.raw_responses()[SERIAL]["getIPData"]
@@ -220,9 +220,10 @@ class TestTheGateRetainsEveryAnswer:
         assert coordinator.raw_responses()[SERIAL]["getIPData"]["response"] == dongle
 
         coordinator._raw_responses.clear()
+        mock_api.getIPData.return_value = dongle
         mock_api.ipaddress = "192.168.1.9"
         await coordinator._fetch_inverter_data(
-            SERIAL, {"sysSn": SERIAL, "minv": "SMILE5-INV"}, 0.0,
+            SERIAL, {"sysSn": SERIAL, "minv": "SMILE5-INV"},
             include_local_ip=True,
         )
         assert coordinator.raw_responses()[SERIAL]["getIPData"]["request"] == {
@@ -467,7 +468,7 @@ class TestTheServicePicksTheRightEntry:
         entries = [_entry_with(first, "one"), _entry_with(second, "two")]
         mock_hass.config_entries.async_entries.return_value = entries
 
-        assert init_mod._resolve_entry_for_export(mock_hass, {"serial": SERIAL}) is entries[1]
+        assert services._resolve_entry_for_export(mock_hass, {"serial": SERIAL}) is entries[1]
 
     def test_an_unknown_serial_is_a_validation_error(self, mock_hass, make_coordinator):
         coordinator = make_coordinator()
@@ -475,14 +476,14 @@ class TestTheServicePicksTheRightEntry:
         mock_hass.config_entries.async_entries.return_value = [_entry_with(coordinator)]
 
         with pytest.raises(ServiceValidationError, match=SERIAL):
-            init_mod._resolve_entry_for_export(mock_hass, {"serial": SERIAL})
+            services._resolve_entry_for_export(mock_hass, {"serial": SERIAL})
 
     def test_a_config_entry_id_is_looked_up_directly(self, mock_hass, make_coordinator):
         entry = _entry_with(make_coordinator())
         mock_hass.config_entries.async_entries.return_value = [entry]
         mock_hass.config_entries.async_get_entry.return_value = entry
 
-        assert init_mod._resolve_entry_for_export(
+        assert services._resolve_entry_for_export(
             mock_hass, {"config_entry_id": "one"}
         ) is entry
         mock_hass.config_entries.async_get_entry.assert_called_once_with("one")
@@ -502,7 +503,7 @@ class TestTheServicePicksTheRightEntry:
         mock_hass.config_entries.async_get_entry.return_value = candidate
 
         with pytest.raises(ServiceValidationError, match="two"):
-            init_mod._resolve_entry_for_export(mock_hass, {"config_entry_id": "two"})
+            services._resolve_entry_for_export(mock_hass, {"config_entry_id": "two"})
 
     @pytest.mark.parametrize("device_id", ["dev", "legacy-composite"])
     def test_a_device_selects_the_entry_it_belongs_to(
@@ -514,11 +515,11 @@ class TestTheServicePicksTheRightEntry:
         # No deprecated multi-owner property is needed on the resulting device.
         lookup = MagicMock(return_value=(SimpleNamespace(id="split-device"), entry))
         monkeypatch.setattr(
-            init_mod.dr, "async_get_device_and_config_entry_for_domain", lookup,
+            services.dr, "async_get_device_and_config_entry_for_domain", lookup,
             raising=False,
         )
 
-        assert init_mod._resolve_entry_for_export(mock_hass, {"device_id": device_id}) is entry
+        assert services._resolve_entry_for_export(mock_hass, {"device_id": device_id}) is entry
         lookup.assert_called_once_with(mock_hass, device_id, domain=DOMAIN)
 
     def test_an_unknown_device_is_a_validation_error(
@@ -526,12 +527,12 @@ class TestTheServicePicksTheRightEntry:
     ):
         mock_hass.config_entries.async_entries.return_value = [_entry_with(make_coordinator())]
         monkeypatch.setattr(
-            init_mod.dr, "async_get_device_and_config_entry_for_domain",
+            services.dr, "async_get_device_and_config_entry_for_domain",
             MagicMock(return_value=(None, None)), raising=False,
         )
 
         with pytest.raises(ServiceValidationError, match="No device has id dev"):
-            init_mod._resolve_entry_for_export(mock_hass, {"device_id": "dev"})
+            services._resolve_entry_for_export(mock_hass, {"device_id": "dev"})
 
     @pytest.mark.parametrize("owner", ["other-domain", "not-loaded"])
     def test_a_device_without_a_loaded_alphaess_owner_is_a_validation_error(
@@ -540,25 +541,25 @@ class TestTheServicePicksTheRightEntry:
         mock_hass.config_entries.async_entries.return_value = [_entry_with(make_coordinator())]
         entry = None if owner == "other-domain" else FakeEntry(entry_id="not-loaded")
         monkeypatch.setattr(
-            init_mod.dr, "async_get_device_and_config_entry_for_domain",
+            services.dr, "async_get_device_and_config_entry_for_domain",
             MagicMock(return_value=(SimpleNamespace(id="dev"), entry)), raising=False,
         )
 
         with pytest.raises(ServiceValidationError, match="does not belong"):
-            init_mod._resolve_entry_for_export(mock_hass, {"device_id": "dev"})
+            services._resolve_entry_for_export(mock_hass, {"device_id": "dev"})
 
     def test_the_sole_loaded_entry_needs_no_argument(self, mock_hass, make_coordinator):
         entry = _entry_with(make_coordinator())
         # An entry without a coordinator (still loading) does not count.
         mock_hass.config_entries.async_entries.return_value = [FakeEntry(entry_id="x"), entry]
 
-        assert init_mod._resolve_entry_for_export(mock_hass, {}) is entry
+        assert services._resolve_entry_for_export(mock_hass, {}) is entry
 
     def test_no_loaded_entry_is_a_validation_error(self, mock_hass):
         mock_hass.config_entries.async_entries.return_value = []
 
         with pytest.raises(ServiceValidationError, match="No AlphaESS config entry"):
-            init_mod._resolve_entry_for_export(mock_hass, {})
+            services._resolve_entry_for_export(mock_hass, {})
 
     def test_several_loaded_entries_must_be_told_apart(self, mock_hass, make_coordinator):
         mock_hass.config_entries.async_entries.return_value = [
@@ -566,7 +567,7 @@ class TestTheServicePicksTheRightEntry:
         ]
 
         with pytest.raises(ServiceValidationError, match="More than one"):
-            init_mod._resolve_entry_for_export(mock_hass, {})
+            services._resolve_entry_for_export(mock_hass, {})
 
 
 class TestTheServiceHandler:
@@ -577,12 +578,12 @@ class TestTheServiceHandler:
         entry = _loaded(coordinator)
         mock_hass.config_entries.async_entries.return_value = [entry]
         monkeypatch.setattr(
-            init_mod, "async_get_integration",
+            services, "async_get_integration",
             AsyncMock(return_value=SimpleNamespace(version="0.9.0")),
         )
         call = SimpleNamespace(hass=mock_hass, data={})
 
-        result = await init_mod._async_service_export_raw_snapshot(call)
+        result = await services._async_service_export_raw_snapshot(call)
 
         assert result["integration_version"] == "0.9.0"
         assert "inverter_1" in result["inverters"]
@@ -594,17 +595,17 @@ class TestTheServiceHandler:
         entry = _loaded(make_coordinator())
         mock_hass.config_entries.async_entries.return_value = [entry]
         monkeypatch.setattr(
-            init_mod, "async_get_integration",
+            services, "async_get_integration",
             AsyncMock(side_effect=RuntimeError("no loader")),
         )
         call = SimpleNamespace(hass=mock_hass, data={})
 
-        result = await init_mod._async_service_export_raw_snapshot(call)
+        result = await services._async_service_export_raw_snapshot(call)
 
         assert result["integration_version"] == "unknown"
 
     def test_the_schema_takes_only_the_three_selectors(self):
-        schema = init_mod.SERVICE_EXPORT_RAW_SNAPSHOT_SCHEMA
+        schema = services.SERVICE_EXPORT_RAW_SNAPSHOT_SCHEMA
         assert schema({}) == {}
         assert schema({"serial": SERIAL}) == {"serial": SERIAL}
         assert schema({"config_entry_id": "one", "device_id": "dev"}) == {
@@ -614,6 +615,6 @@ class TestTheServiceHandler:
             schema({"unexpected": True})
 
     def test_it_is_registered_as_a_response_only_service(self):
-        assert init_mod.SERVICE_EXPORT_RAW_SNAPSHOT == "export_raw_snapshot"
+        assert services.SERVICE_EXPORT_RAW_SNAPSHOT == "export_raw_snapshot"
         assert SupportsResponse.ONLY.value == "only"
         assert DOMAIN == "alphaess"

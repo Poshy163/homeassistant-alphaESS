@@ -1056,7 +1056,7 @@ class TestDiagnosticsAndEvDiscovery:
             == PERIODIC_READ_UNAVAILABLE
         )
 
-    async def test_multiple_ev_chargers_warn_once_and_use_first(
+    async def test_multiple_ev_chargers_request_status_for_both(
         self, make_coordinator, mock_api, caplog
     ):
         coordinator = make_coordinator()
@@ -1067,24 +1067,24 @@ class TestDiagnosticsAndEvDiscovery:
         mock_api.getEvChargerStatusBySn.return_value = {"evchargerStatus": 2}
         mock_api.getEvChargerCurrentsBySn.return_value = {"currentsetting": 16}
 
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(logging.INFO):
             for _ in range(2):
                 await coordinator._fetch_inverter_data(
                     SERIAL,
                     {"minv": "SMILE5-INV"},
-                    throttle_delay=0,
                     get_ev=True,
                 )
 
         warnings = [
             record
             for record in caplog.records
-            if "currently exposes only the first charger" in record.getMessage()
+            if "Discovered 2 EV chargers" in record.getMessage()
         ]
         assert len(warnings) == 1
         assert SERIAL in coordinator._multi_ev_warned
-        assert mock_api.getEvChargerStatusBySn.await_count == 2
-        mock_api.getEvChargerStatusBySn.assert_awaited_with(SERIAL, "EV-FIRST")
+        assert mock_api.getEvChargerStatusBySn.await_count == 4
+        mock_api.getEvChargerStatusBySn.assert_any_await(SERIAL, "EV-FIRST")
+        mock_api.getEvChargerStatusBySn.assert_any_await(SERIAL, "EV-SECOND")
 
 
 class TestUpstreamPollingEdges:
@@ -1169,8 +1169,6 @@ class TestUpstreamPollingEdges:
         coordinator._fetch_inverter_data.assert_awaited_once_with(
             SERIAL,
             current,
-            0.0,
-            get_power=True,
             get_ev=True,
             include_local_ip=True,
         )

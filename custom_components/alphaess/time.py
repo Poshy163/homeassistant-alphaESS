@@ -8,7 +8,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import CONF_SERIAL_NUMBER, INVERTER_SETTING_BLACKLIST, SUBENTRY_TYPE_INVERTER
 from .coordinator import AlphaESSDataUpdateCoordinator
 from .device import build_inverter_device_info
-from .entity import default_object_id
+from .discovery import discovery_platform
+from .entity import configure_entity_identity
 from .sensorlist import CHARGE_DISCHARGE_TIMES
 
 _LOGGER = logging.getLogger(__name__)
@@ -57,7 +58,8 @@ def _parse_time(raw) -> time | None:
         return None
 
 
-async def async_setup_entry(hass, entry, async_add_entities) -> None:
+@discovery_platform
+def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Set up AlphaESS time entities."""
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
@@ -105,7 +107,7 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
         self._entity_category = description.entity_category
         self._icon = description.icon
         self._name = description.name
-        self.entity_id = ENTITY_ID_FORMAT.format(default_object_id(serial, self._name))
+        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
 
         if device_info is not None:
             self._attr_device_info = device_info
@@ -124,7 +126,7 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
         "not set", so both halves read as unknown instead of 00:00. A half that
         was explicitly staged keeps showing what was staged: while the other
         half is still being edited the two can match briefly, and blanking the
-        value then reads as a lost edit — to a person and to an automation that
+        value then reads as a lost edit â€” to a person and to an automation that
         writes one half at a time and reads it back.
         """
         data = self._coordinator.data.get(self._serial, {})
@@ -186,13 +188,9 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
         ):
             return False
         return (
-            self._coordinator.cloud_available
+            self._coordinator.inverter_cloud_available(self._serial)
             and self._coordinator.can_modify_time_controls(self._serial)
         )
-
-    @property
-    def name(self):
-        return f"{self._name}"
 
     @property
     def unique_id(self):

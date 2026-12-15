@@ -5,39 +5,50 @@ import math
 import re
 import time as time_mod
 from copy import deepcopy
-from datetime import timedelta
-from typing import Any
+from datetime import datetime, timedelta
+from typing import Any, NamedTuple
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import update_coordinator as ha_coordinator
+from homeassistant.helpers.redact import REDACTED, async_redact_data
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from alphaess import alphaess
 from alphaess.alphaess import AlphaESSApiError
 
+from .client import SECRET_FIELDS, AlphaESSClient, AlphaESSRateLimited
 from .const import (
     AUTH_FAILURE_CODES,
     CONF_CONTROL_PROFILE,
+    CONF_INVERTER_MODEL,
     CONF_SERIAL_NUMBER,
+    DATA_RETRY_DEADLINES,
     DEFAULT_FAST_SCAN_INTERVAL_SECONDS,
     DOMAIN,
     FAST_API_CALL_INTERVAL_SECONDS,
     LOWER_INVERTER_API_CALL_LIST,
     MAX_LOGGED_RESPONSE_CHARS,
     MIN_API_CALL_INTERVAL_SECONDS,
+    MIN_POLL_READ_GAP_SECONDS,
     PROFILE_AUTOMATIC,
     PROFILE_LEGACY_SCHEDULE_ON_NULL,
     PROFILE_SELF_CONSUMPTION_PLUS,
     PROFILE_SELF_CONSUMPTION_RESERVE,
     RATE_LIMIT_CODE,
     SCAN_INTERVAL,
+    STARTUP_READ_GAP_SECONDS,
+    STARTUP_READ_INTERVAL_SECONDS,
     SUBENTRY_TYPE_INVERTER,
 )
 from .currency import normalize_currency_unit
+from .energy import energy_difference, query_date
 from .enums import AlphaESSNames
+
+# Core 2026.12 distinguishes transport loss from invalid response data.
+_Unreachable = getattr(ha_coordinator, "UpdateFailedUnreachable", UpdateFailed)
 
 _LOGGER = logging.getLogger(__name__)
 _TIMED_SCHEDULE_PROFILES = (PROFILE_AUTOMATIC, PROFILE_LEGACY_SCHEDULE_ON_NULL)
@@ -73,7 +84,7 @@ _EMPTY_PERIODIC_MESSAGE = (
     "and its schedule settings cannot be determined from this response"
 )
 
-# "No operation permissions" — this system is not entitled to the periodic
+# "No operation permissions" â€” this system is not entitled to the periodic
 # endpoints. Documented as permanent, so it is worth caching rather than
 # retrying. See docs/RETURN_CODES.md in alphaess-openAPI.
 PERIODIC_NOT_ENTITLED = 6017
@@ -89,6 +100,14 @@ RAW_ACCOUNT_SCOPE = "account"
 # Bind/unbind calls carry a check code or a verification code in their
 # arguments; those arguments are never retained.
 RAW_UNRECORDED_ARGS = frozenset({"getVerificationCode", "bindSn", "unBindSn"})
+
+
+class _PollRead(NamedTuple):
+    """Timing of the last successful, serialised polling request."""
+
+    endpoint: str
+    started: float
+    setup_discovery: bool = False
 
 
 class ScheduleWriteError(HomeAssistantError):
@@ -166,6 +185,34 @@ def _format_window(begin: Any, end: Any) -> str:
     return f"{begin} - {end}"
 
 
+def _latest_soc(samples: list | None) -> float | None:
+    """Choose the newest valid Storion-S5 sample, preserving a genuine 0%.
+
+    AlphaESS normally returns newest first. Prefer a dated sample when
+    available, even when an API response is out of order.
+    """
+    latest: str = ""
+    result = None
+    for sample in samples or ():
+        if not isinstance(sample, dict):
+            continue
+        soc = sample.get("cbat")
+        if type(soc) not in (int, float) or not 0 <= soc <= 100:
+            continue
+        timestamp = sample.get("uploadTime")
+        if timestamp is not None:
+            if not isinstance(timestamp, str):
+                continue
+            try:
+                timestamp = datetime.fromisoformat(timestamp).isoformat()
+            except ValueError:
+                continue
+        if result is None or (timestamp and timestamp > latest):
+            result = soc
+            latest = timestamp or ""
+    return result
+
+
 class DataProcessor:
     """Helper class for data processing utilities."""
 
@@ -179,7 +226,7 @@ class DataProcessor:
     @staticmethod
     def safe_get(dictionary: dict | None, key: str, default: Any = None) -> Any:
         """Safely get a value from a dictionary."""
-        if dictionary is None:
+        if not isinstance(dictionary, dict):
             return default
         return DataProcessor.process_value(dictionary.get(key), default)
 
@@ -258,12 +305,8 @@ class InverterDataParser:
             AlphaESSNames.wifiMask: self.dp.safe_get(status, "wifimask"),
             AlphaESSNames.wifiGateway: self.dp.safe_get(status, "wifigateway"),
             AlphaESSNames.deviceSerialNumber: self.dp.safe_get(device_info, "sn"),
-            AlphaESSNames.registerKey: self.dp.safe_get(device_info, "key"),
             AlphaESSNames.hardwareVersion: self.dp.safe_get(device_info, "hw"),
             AlphaESSNames.softwareVersion: self.dp.safe_get(device_info, "sw"),
-            AlphaESSNames.apn: self.dp.safe_get(device_info, "apn"),
-            AlphaESSNames.username: self.dp.safe_get(device_info, "username"),
-            AlphaESSNames.password: self.dp.safe_get(device_info, "password"),
             # The logger's Local Info page uses these devinfo fields for module
             # presence. Connection state comes from the corresponding status field.
             AlphaESSNames.ethernetModule: self.dp.safe_get(status, "ethstatus")
@@ -369,9 +412,9 @@ class InverterDataParser:
 
         return {
             AlphaESSNames.SolarProduction: pv,
-            AlphaESSNames.SolarToLoad: self.dp.safe_calculate(pv, feedin),
+            AlphaESSNames.SolarToLoad: energy_difference(pv, feedin),
             AlphaESSNames.SolarToGrid: feedin,
-            AlphaESSNames.SolarToBattery: self.dp.safe_calculate(charge, gridcharge),
+            AlphaESSNames.SolarToBattery: energy_difference(charge, gridcharge),
             AlphaESSNames.GridToLoad: grid_consumption,
             AlphaESSNames.GridToBattery: gridcharge,
             AlphaESSNames.Charge: charge,
@@ -387,7 +430,7 @@ class InverterDataParser:
             AlphaESSNames.DailyEnergyDate: energy_date,
         }
 
-    def parse_power_data(self, power_data: dict, one_day_power: list | None) -> dict[str, Any]:
+    def parse_power_data(self, power_data: dict) -> dict[str, Any]:
         """Parse instantaneous power data."""
         soc = self.dp.safe_get(power_data, "soc")
         grid_details = power_data.get("pgridDetail", {})
@@ -422,13 +465,6 @@ class InverterDataParser:
             ev_power = self.dp.safe_get(ev_details, f"ev{i}Power")
             if ev_power is not None:
                 data[getattr(AlphaESSNames, f"ElectricVehiclePower{key_map[i]}")] = ev_power
-
-        # Fallback SOC from daily data
-        if one_day_power and soc == 0:
-            first_entry = one_day_power[0]
-            cbat = first_entry.get("cbat")
-            if cbat is not None:
-                data[AlphaESSNames.StateOfCharge] = cbat
 
         return data
 
@@ -481,7 +517,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     def __init__(
         self,
         hass: HomeAssistant,
-        client: alphaess.alphaess,
+        client: AlphaESSClient,
         ip_address_map: dict[str, str | None] | None = None,
         inverter_models: list[str] | None = None,
         entry: ConfigEntry | None = None,
@@ -519,6 +555,18 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self._diagnostics_api_snapshot: dict[str, Any] | None = None
         self._diagnostics_schedule_snapshot: dict[str, dict[str, Any]] | None = None
         self._prefetched_ess_list: list[dict[str, Any]] | None = None
+        self.startup_pending = False
+        self._startup_units: list[dict[str, Any]] | None = None
+        # Work queue referencing the original discovered units. A system stays
+        # in this queue until its energy and summary reads have been attempted.
+        self._startup_readings: list[dict[str, Any]] = []
+        self._startup_task: asyncio.Task | None = None
+        self._discovery_failed = False
+        self._last_power_update: dict[str, datetime] = {}
+        self._last_full_by_serial: dict[str, str] = {}
+        self._transport_failure: Exception | None = None
+        self._power_fresh: dict[str, bool] = {}
+        self._cloud_by_serial: dict[str, bool] = {}
         self.entry = entry
 
         self._last_full_poll: float | None = None  # monotonic timestamp of last full poll
@@ -552,17 +600,23 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self.inverter_count = len(self.model_list)
         self.LOCAL_INVERTER_COUNT = 0 if self.inverter_count <= 1 else self.inverter_count
 
-        # AlphaESS advises at least ten seconds between polling calls. Apply it
-        # to every model; unsupported endpoints are skipped separately.
+        # Fallback spacing applies to every model on this account.
         self.throttle_multiplier = float(MIN_API_CALL_INTERVAL_SECONDS)
         self.has_throttle = True
         # All OpenAPI reads and writes share one gate. Poll sleeps alone cannot
         # protect a button/service call that arrives during a coordinator poll.
         self._api_request_lock = asyncio.Lock()
         self._last_api_request_completed: float | None = None
-        # All calls run on the fast lane until the server ever answers 6053;
-        # see _call_interval for the live-probe evidence behind it.
+        self._api_retry_at = 0.0
         self._fast_api_lane = True
+        # Only a successful poll read can shorten the next wait. Keep the
+        # timing of that request and anonymous totals for HA diagnostics.
+        self._last_poll_read: _PollRead | None = None
+        self._startup_power_timing: dict[str, float] | None = None
+        self._read_wait_saved = 0.0
+        self._shortened_waits = 0
+        self._min_read_gap: float | None = None
+        self._min_read_interval: float | None = None
 
         # Per-serial throttle tracking for charge/discharge buttons (monotonic timestamps)
         self.last_discharge_update: dict[str, float] = {}
@@ -631,14 +685,14 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         # it refuses there is no point asking again.
         self._periodic_write_denied: set[str] = set()
 
-        # The current entity model exposes one EV charger per inverter. Do not
-        # silently truncate the upstream list when an account has more.
+        # The first charger retains the inverter-scoped identity across restarts.
+        # Additional chargers have serial-specific identities on child devices.
         self._multi_ev_warned: set[str] = set()
         # Charger child-device info by inverter serial, set by setup's migration.
-        self.charger_device_info: dict[str, Any] = {}
-
-        # Guards temporary mutation of the shared API client's ipaddress
-        self._local_ip_lock = asyncio.Lock()
+        self.charger_device_info: dict[str | tuple[str, str], Any] = {}
+        self.primary_chargers: dict[str, str] = {}
+        self.extra_chargers: dict[str, dict[str, dict]] = {}
+        self.discovery_callbacks = []
 
         # Build subentry lookup for device info
         self._inverter_subentry_map: dict[str, str] = {}
@@ -648,15 +702,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     self._inverter_subentry_map[subentry.data.get(CONF_SERIAL_NUMBER, "")] = subentry_id
 
     def _call_interval(self) -> float:
-        """Return the current spacing between OpenAPI calls.
-
-        At the documented 10-second spacing a two-inverter full poll takes
-        minutes, which blocks HA startup and delays app-side schedule changes
-        by up to five minutes. The new server was live-probed accepting reads at
-        sub-second spacing without 6053, so everything runs at the fast pace
-        and any 6053 drops the session straight back to the documented
-        interval (with that one call retried once).
-        """
+        """Return the normal post-response gap, or the slower fallback."""
         if self._fast_api_lane:
             return min(
                 float(FAST_API_CALL_INTERVAL_SECONDS), self.throttle_multiplier
@@ -665,7 +711,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     @staticmethod
     def _describe_call(method, args, kwargs) -> str:
-        """Render one call the way it would be written by hand."""
+        """Omit code-bearing arguments even with debug logging enabled."""
+        if getattr(method, "__name__", None) in RAW_UNRECORDED_ARGS:
+            return f"{method.__name__}({REDACTED})"
         shown = [repr(arg) for arg in args]
         shown += [f"{key}={value!r}" for key, value in kwargs.items()]
         return f"{getattr(method, '__name__', method)}({', '.join(shown)})"
@@ -673,15 +721,68 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     @staticmethod
     def _describe_response(value: Any) -> str:
         """Render a response, capping the ones that run to thousands of lines."""
-        text = repr(value)
+        text = repr(async_redact_data(value, SECRET_FIELDS))
         if len(text) <= MAX_LOGGED_RESPONSE_CHARS:
             return text
         return f"{text[:MAX_LOGGED_RESPONSE_CHARS]}... [{len(text)} chars]"
 
-    async def _call_cloud_api(self, method, *args, expected_profile: str | None = None, **kwargs) -> Any:
+    async def _wait_for_request(self, poll_endpoint: str | None, *, startup_power: bool) -> float:
+        """Serialise requests and count network time only between distinct reads."""
+        completed = self._last_api_request_completed
+        if completed is None:
+            return 0.0
+        interval = self._call_interval()
+        deadline = completed + interval
+        previous = self._last_poll_read
+        if poll_endpoint is not None and previous is not None and poll_endpoint != previous.endpoint:
+            # Only the successful discovery -> first live power pair changes.
+            # Keep both limits and continue to respect any server cooldown.
+            spacing = min(interval, STARTUP_READ_INTERVAL_SECONDS) if startup_power else interval
+            gap = STARTUP_READ_GAP_SECONDS if startup_power else MIN_POLL_READ_GAP_SECONDS
+            deadline = max(previous.started + spacing, completed + min(interval, gap))
+        now = time_mod.monotonic()
+        if self._api_retry_at - now > interval:
+            # Honour a long Retry-After without parking a queued control or
+            # holding the lock for the duration of the server's cooldown.
+            raise aiohttp.ClientError("AlphaESS HTTP 429 cooldown is still active")
+        remaining = max(deadline, self._api_retry_at) - now
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+            return remaining
+        return 0.0
+
+    def _measure_poll_gap(self, started: float, *, startup_power: bool) -> None:
+        """Count actual time saved after any scheduling or lock contention."""
+        previous = self._last_poll_read
+        completed = self._last_api_request_completed
+        if previous is None or completed is None:
+            return
+        gap = started - completed
+        spacing = started - previous.started
+        if startup_power:
+            # Report the actual separation and how much of the ordinary
+            # read delay remained when the first power request began.
+            interval = self._call_interval()
+            self._startup_power_timing = {
+                "discovery_seconds": completed - previous.started,
+                "gap_seconds": gap,
+                "start_interval_seconds": spacing,
+                "wait_saved_seconds": max(0.0, interval - spacing, min(interval, MIN_POLL_READ_GAP_SECONDS) - gap),
+            }
+        if self._min_read_gap is None or gap < self._min_read_gap:
+            self._min_read_gap = gap
+        if self._min_read_interval is None or spacing < self._min_read_interval:
+            self._min_read_interval = spacing
+        if gap < self._call_interval():
+            self._shortened_waits += 1
+            self._read_wait_saved += self._call_interval() - gap
+
+    async def _call_cloud_api(
+        self, method, *args, expected_profile: str | None = None, poll_read: bool = False, **kwargs,
+    ) -> Any:
         """Call one OpenAPI endpoint after the currently required interval.
 
-        With debug logging on, every request and every response is written out.
+        With debug logging on, binding codes and responses are withheld.
         Establishing what this API actually returns has needed hand-signed
         requests more than once (#267); it should come out of a log instead.
         The last answer from every endpoint is also retained per system, so
@@ -690,33 +791,60 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """
         def check_write_profile() -> None:
             # Both the request lock and a 6053 retry can outlast an inverter reconfiguration.
+            if expected_profile is not None:
+                self._require_cloud_control(kwargs["sysSn"])
             if expected_profile is not None and self.control_profile(kwargs["sysSn"]) != expected_profile:
                 raise ScheduleConflictError("Battery controls changed while waiting to write to AlphaESS")
 
-        tracing = _LOGGER.isEnabledFor(logging.DEBUG)
-        call = self._describe_call(method, args, kwargs) if tracing else ""
-        waited = 0.0
-        async with self._api_request_lock:
-            if self._last_api_request_completed is not None:
-                remaining = self._call_interval() - (
-                    time_mod.monotonic() - self._last_api_request_completed
-                )
-                if remaining > 0:
-                    waited = remaining
-                    await asyncio.sleep(remaining)
-            # Only read the clock when the answer will be used: tests and
-            # production alike should not pay for tracing that is switched off.
-            check_write_profile()
-            started = time_mod.monotonic() if tracing else 0.0
+        async def invoke() -> Any:
             try:
-                result = await method(*args, **kwargs)
+                return await method(*args, **kwargs)
+            except (aiohttp.ClientResponseError, AlphaESSRateLimited) as err:
+                if isinstance(err, aiohttp.ClientResponseError):
+                    if err.status != 429:
+                        raise
+                    limited = AlphaESSRateLimited(err)
+                else:
+                    limited = err
+                # A 429 can also occur on the one 6053 retry. Do not replay it.
+                self._fast_api_lane = False
+                self._api_retry_at = time_mod.monotonic() + max(self.throttle_multiplier, limited.retry_after)
+                if self.entry is not None:
+                    self.hass.data.setdefault(DATA_RETRY_DEADLINES, {})[self.entry.entry_id] = self._api_retry_at
+                _LOGGER.info("AlphaESS HTTP 429, switching to %ss spacing", self.throttle_multiplier)
+                raise limited from None
+
+        tracing = _LOGGER.isEnabledFor(logging.DEBUG)
+        endpoint = self._endpoint_name(method)
+        private = endpoint in RAW_UNRECORDED_ARGS
+        call = self._describe_call(method, args, kwargs) if tracing else ""
+        async with self._api_request_lock:
+            # Recheck the lane inside the lock. A preceding call may have
+            # switched this account to the slow pace while we were queued.
+            eligible = poll_read and self._fast_api_lane and not private and expected_profile is None
+            startup_power = (
+                eligible and self.startup_pending and endpoint == "getLastPowerData"
+                and self._last_poll_read is not None and self._last_poll_read.setup_discovery
+            )
+            waited = await self._wait_for_request(endpoint if eligible else None, startup_power=startup_power)
+            check_write_profile()
+            started = time_mod.monotonic() if tracing or eligible else 0.0
+            if eligible:
+                self._measure_poll_gap(started, startup_power=startup_power)
+            # Clear before awaiting so timeouts, cancellation and rejected
+            # calls cannot pass an old read's timing to another request.
+            self._last_poll_read = None
+            try:
+                result = await invoke()
                 if tracing:
                     _LOGGER.debug(
                         "API %s -> %s (%.2fs, waited %.2fs)",
-                        call, self._describe_response(result),
+                        call, REDACTED if private else self._describe_response(result),
                         time_mod.monotonic() - started, waited,
                     )
                 self._record_raw(method, args, kwargs, response=result)
+                if eligible and result is not None:
+                    self._last_poll_read = _PollRead(endpoint, started)
                 return result
             except AlphaESSApiError as err:
                 if err.code == RATE_LIMIT_CODE and self._fast_api_lane:
@@ -731,21 +859,21 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     await asyncio.sleep(self.throttle_multiplier)
                     check_write_profile()
                     try:
-                        retried = await method(*args, **kwargs)
+                        retried = await invoke()
                     except AlphaESSApiError as retry_err:
                         self._record_raw(method, args, kwargs, error=retry_err)
                         raise
                     if tracing:
                         _LOGGER.debug(
                             "API %s retried after 6053 -> %s",
-                            call, self._describe_response(retried),
+                            call, REDACTED if private else self._describe_response(retried),
                         )
                     self._record_raw(method, args, kwargs, response=retried)
                     return retried
                 if tracing:
                     _LOGGER.debug(
                         "API %s -> %s (%.2fs, waited %.2fs)",
-                        call, describe_api_error(err),
+                        call, err.code if private else describe_api_error(err),
                         time_mod.monotonic() - started, waited,
                     )
                 self._record_raw(method, args, kwargs, error=err)
@@ -754,7 +882,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 if tracing:
                     _LOGGER.debug(
                         "API %s raised %s: %s (%.2fs, waited %.2fs)",
-                        call, type(err).__name__, err,
+                        call, type(err).__name__, REDACTED if private else err,
                         time_mod.monotonic() - started, waited,
                     )
                 self._record_raw(method, args, kwargs, exception=err)
@@ -794,17 +922,20 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         record: dict[str, Any] = {
             "captured_at": dt_util.utcnow().isoformat(timespec="seconds"),
         }
-        if endpoint not in RAW_UNRECORDED_ARGS:
+        private = endpoint in RAW_UNRECORDED_ARGS
+        if not private:
             record["request"] = {
                 "args": [deepcopy(arg) for arg in args],
                 "kwargs": deepcopy(kwargs),
             }
         if error is not None:
-            record["error"] = {"code": error.code, "message": str(error)}
+            record["error"] = {"code": error.code, "message": REDACTED if private else str(error)}
         elif exception is not None:
-            record["exception"] = f"{type(exception).__name__}: {exception}"
+            record["exception"] = f"{type(exception).__name__}: {REDACTED if private else exception}"
         else:
-            record["response"] = deepcopy(response)
+            # The binding API normally returns null. Do not retain a server
+            # echo of the submitted code in any other response shape.
+            record["response"] = None if private else async_redact_data(response, SECRET_FIELDS)
         self._raw_responses.setdefault(scope, {})[endpoint] = record
 
     def _record_local_raw(self, serial: str, ip: str | None, response: Any) -> None:
@@ -812,7 +943,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self._raw_responses.setdefault(serial, {})["getIPData"] = {
             "captured_at": dt_util.utcnow().isoformat(timespec="seconds"),
             "request": {"ip": ip},
-            "response": deepcopy(response),
+            "response": async_redact_data(response, SECRET_FIELDS),
         }
 
     def raw_responses(self) -> dict[str, dict[str, dict[str, Any]]]:
@@ -859,11 +990,15 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         failure. Reads want the older, softer behaviour: an endpoint this
         account cannot use (6017) or a momentarily unhappy one should leave that
         one value missing, not abort the whole inverter fetch and trip the
-        error backoff. Transport errors still propagate — those really do mean
+        error backoff. Transport errors still propagate â€” those really do mean
         the inverter is unreachable.
         """
         try:
-            return await self._call_cloud_api(method, *args)
+            return await self._call_cloud_api(method, *args, poll_read=True)
+        except aiohttp.ClientResponseError as err:
+            if err.status == 401:
+                raise ConfigEntryAuthFailed("AlphaESS credentials rejected") from err
+            raise
         except AlphaESSApiError as err:
             if err.code in AUTH_FAILURE_CODES:
                 raise ConfigEntryAuthFailed(
@@ -883,10 +1018,17 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             return units
         return await self._read(self.api.getESSList)
 
-    def set_prefetched_ess_list(self, units: list[dict[str, Any]]) -> None:
-        """Reuse setup discovery and account for the request in API spacing."""
+    def set_prefetched_ess_list(
+        self, units: list[dict[str, Any]], *, started_at: float | None = None, completed_at: float | None = None,
+    ) -> None:
+        """Reuse discovery, including its actual request timing when available."""
         self._prefetched_ess_list = units
-        self._last_api_request_completed = time_mod.monotonic()
+        self._record_raw(self.api.getESSList, (), {}, response=units)
+        self._last_api_request_completed = completed_at if completed_at is not None else time_mod.monotonic()
+        self._last_poll_read = (
+            _PollRead("getESSList", started_at, setup_discovery=True)
+            if started_at is not None and completed_at is not None else None
+        )
 
     def _prune_unbound_systems(self, active_serials: set[str]) -> None:
         """Drop state for systems absent from a successful ESS-list response."""
@@ -910,6 +1052,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 self._periodic_enable_sent,
                 self.number_settings,
                 self._backup_reserves,
+                self._last_power_update,
+                self._last_full_by_serial,
+                self._power_fresh,
+                self._cloud_by_serial,
                 self._inverter_error_count,
                 self.last_charge_update,
                 self.last_discharge_update,
@@ -918,6 +1064,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self._periodic_write_denied.discard(serial)
             self._periodic_overlaid_serials.discard(serial)
             self._multi_ev_warned.discard(serial)
+            self.extra_chargers.pop(serial, None)
             # Drop the write lock too, but never while a transaction holds it:
             # popping a held lock would let a new one be created alongside it.
             lock = self._schedule_locks.get(serial)
@@ -939,9 +1086,23 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def schedule_writes_allowed(self, serial: str) -> bool:
         """Only the automatic and legacy schedule profiles allow timed writes."""
-        return self.control_profile(serial) in _TIMED_SCHEDULE_PROFILES
+        return (
+            not self.startup_pending
+            and self.inverter_cloud_available(serial)
+            and self.control_profile(serial) in _TIMED_SCHEDULE_PROFILES
+        )
+
+    def inverter_cloud_available(self, serial: str) -> bool:
+        """Whether this specific inverter returned usable cloud data."""
+        return self.cloud_available and self._cloud_by_serial.get(serial, not self.startup_pending)
+
+    def _require_cloud_control(self, serial: str) -> None:
+        """Never act on a partial initial snapshot or an offline system."""
+        if self.startup_pending or not self.inverter_cloud_available(serial):
+            raise ScheduleWriteError("Wait for AlphaESS to finish loading this inverter's cloud settings")
 
     def _require_schedule_writes(self, serial: str) -> str:
+        self._require_cloud_control(serial)
         profile = self.control_profile(serial)
         if profile == PROFILE_SELF_CONSUMPTION_PLUS:
             raise ScheduleWriteError(_SELF_CONSUMPTION_PLUS_READ_ONLY)
@@ -1007,6 +1168,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     async def async_set_backup_reserve(self, serial: str, value: float) -> None:
         """Update only batUseCap and verify the complete discharge readback."""
+        self._require_cloud_control(serial)
         if type(value) not in (int, float) or not 10 <= value <= 100 or int(value) != value:
             raise HomeAssistantError("Backup reserve must be a whole percentage from 10 to 100")
         async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
@@ -1068,6 +1230,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     async def set_ev_charger_current(self, serial: str, value: int) -> None:
         """Set EV charger current setting."""
+        self._require_cloud_control(serial)
         result = await self._call_cloud_api(
             self.api.setEvChargerCurrentsBySn,
             sysSn=serial, currentsetting=value,
@@ -1078,9 +1241,12 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         )
         await self.async_request_refresh()
 
-    def get_ev_charger_status_raw(self, serial: str) -> int | None:
+    def get_ev_charger_status_raw(self, serial: str, extra_serial: str | None = None) -> int | None:
         """Return EV charger raw status if available."""
-        serial_data = self.data.get(serial, {})
+        serial_data = (
+            self.extra_chargers.get(serial, {}).get(extra_serial, {}) if extra_serial
+            else self.data.get(serial, {})
+        )
         status = serial_data.get(AlphaESSNames.evchargerstatusraw)
         if status is None:
             status = serial_data.get(AlphaESSNames.evchargerstatus)
@@ -1090,7 +1256,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         except (TypeError, ValueError):
             return None
 
-    def can_control_ev(self, serial: str, direction: int) -> bool:
+    def can_control_ev(self, serial: str, direction: int, extra_serial: str | None = None) -> bool:
         """Whether an EV command looks compatible with the last known state.
 
         Direction: 0 = stop, 1 = start.
@@ -1100,7 +1266,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         old as the last poll, and our mapping of states to allowed commands is
         our reading of the API rather than the API's own rule.
         """
-        status = self.get_ev_charger_status_raw(serial)
+        status = self.get_ev_charger_status_raw(serial, extra_serial)
         if status is None:
             return False
 
@@ -1119,6 +1285,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         blocked every command indefinitely. The charger is the authority on what
         it will accept, so ask it and report what it says.
         """
+        self._require_cloud_control(serial)
         control_mode = int(direction)
         if not self.can_control_ev(serial, control_mode):
             _LOGGER.debug(
@@ -1141,8 +1308,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     async def reset_config(self, serial: str) -> None:
         """Reset both legacy backup stores (backup mode only).
 
-        The periodic store cannot be cleared — AlphaESS rejects empty period
-        lists — so on periodic-governed systems this action raises and the
+        The periodic store cannot be cleared â€” AlphaESS rejects empty period
+        lists â€” so on periodic-governed systems this action raises and the
         Reset button reports unavailable instead.
         """
         await self._safe_async_apply_schedule(
@@ -1170,7 +1337,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Update discharge configuration for specified time period.
 
         Only slot 1 is written. The buttons used to zero slot 2 as well, which
-        on the periodic store deleted an app-configured second period — the
+        on the periodic store deleted an app-configured second period â€” the
         same class of app-state stomp as issue #269.
         """
         start_time, end_time = self.time_helper.calculate_time_window(time_period)
@@ -2037,10 +2204,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         if "charge" in legacy and "discharge" in legacy:
             self._remove_schedule_view(serial, legacy)
 
-    async def _read_current_periodic_schedule(self, serial: str) -> dict[str, Any]:
+    async def _read_current_periodic_schedule(self, serial: str, *, poll_read: bool = False) -> dict[str, Any]:
         """Use the same fresh response to select the store in polls and writes."""
         try:
-            payload = await self._call_cloud_api(self.api.getTimeChargeBySn, serial)
+            payload = await self._call_cloud_api(self.api.getTimeChargeBySn, serial, poll_read=poll_read)
         except AlphaESSApiError as err:
             self._leave_empty_periodic_state(serial)
             if err.code == PERIODIC_NOT_ENTITLED:
@@ -2085,7 +2252,12 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         lock = self._schedule_locks.setdefault(serial, asyncio.Lock())
         async with lock:
             try:
-                await self._read_current_periodic_schedule(serial)
+                await self._read_current_periodic_schedule(serial, poll_read=True)
+            except aiohttp.ClientResponseError as err:
+                if err.status == 401:
+                    raise ConfigEntryAuthFailed("AlphaESS credentials rejected") from err
+                _LOGGER.debug("Periodic schedule probe failed for %s: %s", serial, err)
+                return None
             except AlphaESSApiError as err:
                 if err.code in AUTH_FAILURE_CODES:
                     raise ConfigEntryAuthFailed(f"AlphaESS credentials rejected: {err}") from err
@@ -2196,7 +2368,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                             not in (existing.get("weeks") or ())
                         ):
                             # Retargeting would be accepted, run on other
-                            # weekdays, and do nothing now — an inert write of
+                            # weekdays, and do nothing now â€” an inert write of
                             # exactly the issue #269 kind.
                             raise ScheduleWriteError(
                                 f"The periodic schedule is weekly and {side} period "
@@ -2712,298 +2884,336 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             )
             raise error_type(f"{outcome} for {serial}: {error}") from error
 
-    async def _async_update_data(self) -> dict[str, dict[str, Any]] | None:
-        """Update data via library."""
-        if self.data is None:
-            self.data = {}
+    def enable_staged_startup(self, *, discovery_failed: bool = False) -> None:
+        """Publish live telemetry before gathering settings and accessories."""
+        self.startup_pending = True
+        self._discovery_failed = discovery_failed
 
-        if self.alt_polling_mode:
-            return await self._async_update_data_alt()
+    async def async_complete_startup(self) -> None:
+        """Finish setup through Core's refresh lock, failure handling and listeners.
 
-        self._poll_tick_count += 1
-        self._last_poll_type = "normal"
-
+        A manual or scheduled refresh can consume the remaining work first.
+        The entry owns the background task and cancels it on unload.
+        """
+        if self._startup_units is None or self._startup_task is not None:
+            return
+        self._startup_task = asyncio.current_task()
         try:
-            throttle_delay = self._call_interval()
+            # At most two publications per inverter, then one for settings.
+            # Bound the loop even if Core is stopping and skips refreshes.
+            for _ in range(2 * len(self._startup_readings) + 1):
+                await self.async_refresh()
+                if self._startup_units is None or not self.last_update_success:
+                    break
+        finally:
+            self._startup_task = None
 
-            # Get list of registered inverters
-            units = await self._async_get_ess_list()
-            if units is None:
-                return self._finalize_data()
-            if not isinstance(units, list) or any(
-                not isinstance(unit, dict) for unit in units
-            ):
-                raise TypeError("getESSList returned an invalid response shape")
-            if any(
-                not isinstance(unit.get("sysSn"), str)
-                or not unit["sysSn"].strip()
-                for unit in units
-            ):
-                _LOGGER.warning("getESSList returned an item without a valid system serial")
-                self.cloud_available = False
-                self._update_diagnostics()
-                return self._finalize_data()
-            active_serials = {unit["sysSn"] for unit in units}
-            if len(active_serials) != len(units):
-                _LOGGER.warning("getESSList returned duplicate system serials")
-                units = list({unit["sysSn"]: unit for unit in units}.values())
-            self._prune_unbound_systems(active_serials)
-            if not units:
-                self.cloud_available = True
-                self._last_full_poll_utc = dt_util.utcnow().isoformat(timespec="seconds")
-                return self._finalize_data()
-            await asyncio.sleep(throttle_delay)
+    def defers_currency(self, serial: str) -> bool:
+        """Wait for the site's own summary before registering monetary units."""
+        return any(unit["sysSn"] == serial for unit in self._startup_readings)
 
-            # Resolve the store before fetching its settings in this cycle.
-            await self._async_refresh_periodic_schedules(units)
-
-            # Fetch data per-inverter separately
-            any_success = False
-            for idx, unit in enumerate(units):
-                serial = unit["sysSn"]
-
-                # Per-inverter error backoff
-                err_count = self._inverter_error_count.get(serial, 0)
-                if err_count >= self._ERROR_BACKOFF_THRESHOLD:
-                    if self._poll_tick_count % self._ERROR_BACKOFF_CYCLES != 0:
-                        _LOGGER.debug(
-                            "Skipping %s (backed off, %s consecutive errors)",
-                            serial, err_count,
-                        )
-                        continue
-
-                try:
-                    schedule_revision = self._schedule_write_revisions.get(serial, 0)
-                    invertor = await self._fetch_inverter_data(
-                        serial, unit, throttle_delay, get_power=True, get_ev=True,
-                        include_local_ip=(idx == 0),
-                    )
-                    inverter_data = self._parse_inverter_data(invertor)
-                    if self._should_read_legacy_schedule(serial):
-                        self._cache_legacy_state(
-                            serial,
-                            inverter_data,
-                            expected_revision=schedule_revision,
-                        )
-                    self._overlay_schedule_view(serial, inverter_data)
-                    self.data[serial] = inverter_data
-                    self._inverter_error_count[serial] = 0
-                    any_success = True
-                except asyncio.CancelledError:
-                    raise
-                except ConfigEntryAuthFailed:
-                    raise
-                except aiohttp.ClientResponseError as err:
-                    if err.status == 401:
-                        raise ConfigEntryAuthFailed("AlphaESS credentials rejected") from err
-                    _LOGGER.warning("Error fetching data for %s: %s", serial, err)
-                    self._inverter_error_count[serial] = self._inverter_error_count.get(serial, 0) + 1
-                except Exception as err:
-                    _LOGGER.warning("Error fetching data for %s: %s", serial, err)
-                    self._inverter_error_count[serial] = self._inverter_error_count.get(serial, 0) + 1
-
-            # Fetch local IP data per-inverter for those with configured IPs
-            await self._fetch_per_inverter_local_data()
-
-            self.cloud_available = any_success
-            if any_success:
-                self._last_full_poll_utc = dt_util.utcnow().isoformat(timespec="seconds")
-            else:
-                _LOGGER.warning("All per-inverter fetches failed")
-            return self._finalize_data()
-
-        except ConfigEntryAuthFailed:
-            raise
-        except (aiohttp.ClientConnectorError, aiohttp.ClientResponseError, TypeError) as error:
-            _LOGGER.warning("Cloud API error: %s", error)
-            self.cloud_available = False
-            self._update_diagnostics()
-            return await self._fallback_to_local_data(error)
-        except Exception as error:
-            _LOGGER.error("Unexpected error fetching data: %s", error)
-            self.cloud_available = False
-            self._update_diagnostics()
-            return await self._fallback_to_local_data(error)
-
-    async def _async_update_data_alt(self) -> dict[str, dict[str, Any]] | None:
-        """Alt polling mode: fast poll for live power data, full poll at scan_interval cadence."""
-        now = time_mod.monotonic()
-        self._poll_tick_count += 1
-        need_full = (
-            self._last_full_poll is None
-            or (now - self._last_full_poll) >= self._full_poll_interval.total_seconds()
+    def _backed_off(self, serial: str) -> bool:
+        """Skip repeated failures, retrying one in every five polls."""
+        return (
+            self._inverter_error_count.get(serial, 0) >= self._ERROR_BACKOFF_THRESHOLD
+            and self._poll_tick_count % self._ERROR_BACKOFF_CYCLES != 0
         )
 
+    def _record_connectivity(self, serial: str, connected: bool) -> None:
+        """A healthy sibling must never make this inverter's readings look current."""
+        self._cloud_by_serial[serial] = connected
+        self._inverter_error_count[serial] = (
+            0 if connected else self._inverter_error_count.get(serial, 0) + 1
+        )
+        if not connected:
+            self._power_fresh[serial] = False
+
+    async def _read_channel(self, method, *args) -> Any:
+        """Isolate a timeout or malformed response to this endpoint."""
         try:
-            throttle_delay = self._call_interval()
+            return await self._read(method, *args)
+        except (aiohttp.ClientError, OSError, ValueError) as err:
+            if isinstance(err, (aiohttp.ClientConnectionError, OSError)):
+                self._transport_failure = err
+            _LOGGER.debug("Failed to read %s: %s", self._endpoint_name(method), err)
+            return None
 
-            if need_full:
-                # Full poll — per-inverter API calls
-                self._last_poll_type = "full"
-                _LOGGER.debug("Alt mode: performing full poll")
-                units = await self._async_get_ess_list()
-                if units is None:
-                    return self._finalize_data()
-                if not isinstance(units, list) or any(
-                    not isinstance(unit, dict) for unit in units
-                ):
-                    raise TypeError("getESSList returned an invalid response shape")
-                if any(
-                    not isinstance(unit.get("sysSn"), str)
-                    or not unit["sysSn"].strip()
-                    for unit in units
-                ):
-                    _LOGGER.warning(
-                        "getESSList returned an item without a valid system serial"
-                    )
-                    self.cloud_available = False
-                    self._update_diagnostics()
-                    return self._finalize_data()
-                active_serials = {unit["sysSn"] for unit in units}
-                if len(active_serials) != len(units):
-                    _LOGGER.warning("getESSList returned duplicate system serials")
-                    units = list({unit["sysSn"]: unit for unit in units}.values())
-                self._prune_unbound_systems(active_serials)
-                if not units:
-                    self.cloud_available = True
-                    self._last_full_poll = now
-                    self._last_full_poll_utc = dt_util.utcnow().isoformat(timespec="seconds")
-                    return self._finalize_data()
-                await asyncio.sleep(throttle_delay)
+    async def _fetch_power(self, serial: str, unit: dict, *, fast: bool = False) -> None:
+        """Record freshness only for a new, usable sample."""
+        if unit.get("minv") in LOWER_INVERTER_API_CALL_LIST:
+            if fast:
+                return
+            samples = await self._read_channel(self.api.getOneDayPowerBySn, serial, query_date(self.entry, serial))
+            unit["LimitedSOC"] = _latest_soc(samples) if isinstance(samples, list) else None
+        else:
+            power = await self._read_channel(self.api.getLastPowerData, serial)
+            unit["LastPower"] = power if isinstance(power, dict) else None
 
-                # Resolve the schedule mode before fetching; see the normal
-                # poll for why this must happen in the same cycle.
-                await self._async_refresh_periodic_schedules(units)
+        self._power_fresh[serial] = self._has_power(unit)
+        if self._power_fresh[serial]:
+            self._last_power_update[serial] = dt_util.utcnow()
 
-                any_success = False
-                for idx, unit in enumerate(units):
-                    serial = unit["sysSn"]
-                    try:
-                        schedule_revision = self._schedule_write_revisions.get(serial, 0)
-                        invertor = await self._fetch_inverter_data(
-                            serial, unit, throttle_delay, get_power=True, get_ev=True,
-                            include_local_ip=(idx == 0),
-                        )
-                        inverter_data = self._parse_inverter_data(invertor)
-                        if self._should_read_legacy_schedule(serial):
-                            self._cache_legacy_state(
-                                serial,
-                                inverter_data,
-                                expected_revision=schedule_revision,
-                            )
-                        self._overlay_schedule_view(serial, inverter_data)
-                        self.data[serial] = inverter_data
-                        # Clear error count on success
-                        self._inverter_error_count[serial] = 0
-                        any_success = True
-                    except asyncio.CancelledError:
-                        raise
-                    except ConfigEntryAuthFailed:
-                        raise
-                    except aiohttp.ClientResponseError as err:
-                        if err.status == 401:
-                            raise ConfigEntryAuthFailed("AlphaESS credentials rejected") from err
-                        _LOGGER.debug("Alt mode full poll failed for %s: %s", serial, err)
-                        self._inverter_error_count[serial] = self._inverter_error_count.get(serial, 0) + 1
-                    except Exception as err:
-                        _LOGGER.debug("Alt mode full poll failed for %s: %s", serial, err)
-                        self._inverter_error_count[serial] = self._inverter_error_count.get(serial, 0) + 1
+    async def _fetch_totals(self, serial: str, unit: dict, *, fast: bool = False) -> None:
+        """Choose the installation's day at the time of the energy request."""
+        energy = await self._read_channel(self.api.getOneDateEnergyBySn, serial, query_date(self.entry, serial))
+        unit["OneDateEnergy"] = energy if isinstance(energy, dict) else None
+        if not fast:
+            summary = await self._read_channel(self.api.getSumDataForCustomer, serial)
+            unit["SumData"] = summary if isinstance(summary, dict) else None
 
-                self.cloud_available = any_success
-                if any_success:
-                    self._last_full_poll = now
-                    self._last_full_poll_utc = dt_util.utcnow().isoformat(timespec="seconds")
-                else:
-                    _LOGGER.warning("Alt mode: all per-inverter fetches failed during full poll")
-            else:
-                # Fast poll — stagger: pick one inverter per tick (round-robin)
-                self._last_poll_type = "fast"
-                serials = list(self.data.keys())
-                if serials:
-                    serial = serials[self._fast_poll_index % len(serials)]
-                    self._fast_poll_index += 1
-
-                    # Per-inverter error backoff
-                    err_count = self._inverter_error_count.get(serial, 0)
-                    if err_count >= self._ERROR_BACKOFF_THRESHOLD:
-                        # Retry every N cycles to see if it recovers
-                        if self._poll_tick_count % self._ERROR_BACKOFF_CYCLES != 0:
-                            _LOGGER.debug(
-                                "Alt mode: skipping %s (backed off, %s consecutive errors)",
-                                serial, err_count,
-                            )
-                            return self._finalize_data()
-
-                    _LOGGER.debug("Alt mode: fast poll for %s", serial)
-                    try:
-                        # getLastPowerData — real-time watts/SOC (skip for unsupported models)
-                        model = self.data[serial].get("Model")
-                        if model not in LOWER_INVERTER_API_CALL_LIST:
-                            power_data = await self._read(self.api.getLastPowerData, serial)
-                            if power_data:
-                                parsed = self.parser.parse_power_data(power_data, None)
-                                self.data[serial].update(parsed)
-                            await asyncio.sleep(throttle_delay)
-
-                        # getOneDateEnergyBySn — daily energy counters
-                        energy_data = await self._read(
-                            self.api.getOneDateEnergyBySn,
-                            serial, dt_util.now().strftime("%Y-%m-%d")
-                        )
-                        if energy_data:
-                            parsed = self.parser.parse_energy_data(energy_data)
-                            self.data[serial].update(parsed)
-                        await asyncio.sleep(throttle_delay)
-
-                        # EV charger status if one is known
-                        ev_sn = self.data[serial].get(AlphaESSNames.evchargersn)
-                        if ev_sn:
-                            ev_status = await self._read(
-                                self.api.getEvChargerStatusBySn, serial, ev_sn)
-                            status = self.parser.parse_ev_status(ev_status, ev_sn)
-                            self.data[serial][AlphaESSNames.evchargerstatus] = status
-                            self.data[serial][AlphaESSNames.evchargerstatusraw] = status
-                            await asyncio.sleep(throttle_delay)
-
-                        # Clear error count on success
-                        self._inverter_error_count[serial] = 0
-                    except asyncio.CancelledError:
-                        raise
-                    except ConfigEntryAuthFailed:
-                        raise
-                    except aiohttp.ClientResponseError as err:
-                        if err.status == 401:
-                            raise ConfigEntryAuthFailed("AlphaESS credentials rejected") from err
-                        _LOGGER.debug("Alt mode fast poll failed for %s: %s", serial, err)
-                        self._inverter_error_count[serial] = self._inverter_error_count.get(serial, 0) + 1
-                    except Exception as err:
-                        _LOGGER.debug("Alt mode fast poll failed for %s: %s", serial, err)
-                        self._inverter_error_count[serial] = self._inverter_error_count.get(serial, 0) + 1
-
-            # Fetch local IP data per-inverter for those with configured IPs
-            await self._fetch_per_inverter_local_data()
-
-            return self._finalize_data()
-
+    async def _async_startup_read(
+        self, unit: dict, *, publish_power: bool, resume: bool = False,
+    ) -> bool:
+        """Return True if this system's totals still need a background read."""
+        serial = unit["sysSn"]
+        try:
+            # Reuse an earlier live sample without moving its timestamp.
+            if not resume or ("LastPower" not in unit and "LimitedSOC" not in unit):
+                await self._fetch_power(serial, unit)
+                if publish_power and "LastPower" in unit and self._power_fresh[serial]:
+                    self.data[serial].update(self.parser.parse_power_data(unit["LastPower"]))
+                    self._record_connectivity(serial, True)
+                    return True
+            # Missing power may still leave usable energy, or a working sibling.
+            await self._fetch_totals(serial, unit)
+            self.data[serial] = self._parse_inverter_data(unit)
+            self._record_connectivity(serial, self._has_telemetry(unit))
         except ConfigEntryAuthFailed:
             raise
-        except (aiohttp.ClientConnectorError, aiohttp.ClientResponseError, TypeError) as error:
-            _LOGGER.warning("Cloud API error (alt mode): %s", error)
-            self.cloud_available = False
-            self._update_diagnostics()
-            return await self._fallback_to_local_data(error)
         except Exception as error:
-            _LOGGER.error("Unexpected error fetching data (alt mode): %s", error)
+            _LOGGER.warning("Error fetching initial inverter data: %s", error)
+            self._record_connectivity(serial, False)
+            self.data[serial] = self.parser.parse_basic_info(unit)
+        return False
+
+    async def _async_startup_telemetry(self, units: list[dict]) -> None:
+        """Prioritise a single inverter or a unique local logger on a shared account."""
+        candidates = units if len(units) == 1 else [
+            unit for unit in units if self.ip_address_map.get(unit["sysSn"])
+        ]
+        primary = candidates[0] if len(candidates) == 1 else None
+        if primary is not None and primary.get("minv") not in LOWER_INVERTER_API_CALL_LIST:
+            # Keep the discovery order for diagnostics and device registration.
+            self.data = {u["sysSn"]: self.parser.parse_basic_info(u) for u in units}
+            units = [primary, *(u for u in units if u is not primary)]
+        else:
+            primary = None
+
+        for unit in units:
+            if await self._async_startup_read(unit, publish_power=unit is primary):
+                # Only the first unit can take this path. It still needs totals.
+                self._startup_readings = units
+                break
+        self.cloud_available = any(self._cloud_by_serial.get(sn, False) for sn in self.data)
+
+    @staticmethod
+    def _has_power(unit: dict) -> bool:
+        """A valid zero is data. An otherwise empty object is not."""
+        if unit.get("minv") in LOWER_INVERTER_API_CALL_LIST:
+            return unit.get("LimitedSOC") is not None
+        power = unit.get("LastPower") or {}
+        return any(
+            type(power.get(key)) in (int, float) and math.isfinite(power[key])
+            for key in ("soc", "pbat", "pload", "ppv", "pgrid", "pev", "prealL1", "prealL2", "prealL3")
+        )
+
+    @staticmethod
+    def _has_telemetry(unit: dict) -> bool:
+        """Test primary readings independently of schedule and charger permissions."""
+        return AlphaESSDataUpdateCoordinator._has_power(unit) or any(
+            type(value) in (int, float) and math.isfinite(value)
+            for channel in ("OneDateEnergy", "SumData")
+            for value in (unit.get(channel) or {}).values()
+        )
+
+    async def _async_update_data(self) -> dict[str, dict[str, Any]]:
+        """Share discovery, error handling and full polls across both poll modes."""
+        if self.data is None:
+            self.data = {}
+        self._transport_failure = None
+        completing = self._startup_units is not None
+        local: dict[str, dict] | None = None
+        if not completing:
+            # A manual refresh may have finished startup while the background
+            # task waited on Core's refresh lock. Do not poll everything twice.
+            if self._startup_task is not None and self._startup_task is asyncio.current_task():
+                return self.data
+            self._poll_tick_count += 1
+
+        try:
+            if self._discovery_failed:
+                self._discovery_failed = False
+                raise ConnectionError("AlphaESS discovery failed during setup")
+            if completing:
+                if self._startup_readings:
+                    # Publish each sibling's live sample before its totals, too.
+                    # Only consume finished work so cancellation is resumable.
+                    if not await self._async_startup_read(
+                        self._startup_readings[0], publish_power=True, resume=True,
+                    ):
+                        self._startup_readings.pop(0)
+                    self.cloud_available = any(self._cloud_by_serial.get(sn, False) for sn in self.data)
+                    return self._finalize_data()
+                units = self._startup_units
+            elif (
+                self.alt_polling_mode and self._last_full_poll is not None
+                and time_mod.monotonic() - self._last_full_poll < self._full_poll_interval.total_seconds()
+            ):
+                return await self._async_poll_fast()
+            else:
+                units = await self._async_get_ess_list()
+                if units is not None and (
+                    not isinstance(units, list) or any(not isinstance(unit, dict) for unit in units)
+                ):
+                    raise TypeError("getESSList returned an invalid response shape")
+                if units is None or any(
+                    not isinstance(unit.get("sysSn"), str) or not unit["sysSn"].strip()
+                    for unit in units
+                ):
+                    # A malformed answer is not an authoritative unbind. Never
+                    # publish old measurements as a successful fresh reading.
+                    if self.startup_pending or any(self.ip_address_map.values()):
+                        raise UpdateFailed("No valid AlphaESS discovery data")
+                    self.cloud_available = False
+                    for serial in self.data:
+                        self._record_connectivity(serial, False)
+                    return self._finalize_data()
+                by_serial = {unit["sysSn"]: dict(unit) for unit in units}
+                if len(by_serial) != len(units):
+                    _LOGGER.warning("getESSList returned duplicate system serials")
+                self._prune_unbound_systems(set(by_serial))
+                units = list(by_serial.values())
+
+            if self.startup_pending and not completing and units:
+                self._last_poll_type = "startup"
+                await self._async_startup_telemetry(units)
+                if not self.cloud_available:
+                    raise self._transport_failure or UpdateFailed("No usable AlphaESS telemetry")
+                self._startup_units = units
+                return self._finalize_data()
+
+            self._last_poll_type = "full" if self.alt_polling_mode else "normal"
+            # Each logger has an independent target and does not consume the
+            # cloud quota. Only merge replies after both sets of reads finish.
+            local = {unit["sysSn"]: {} for unit in units if self.ip_address_map.get(unit["sysSn"])}
+            if local:
+                try:
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(self._fetch_per_inverter_local_data(local))
+                        await self._async_poll_full(units)
+                except* ConfigEntryAuthFailed as errors:
+                    raise errors.exceptions[0] from None
+                for serial, values in local.items():
+                    if serial in self.data:
+                        self.data[serial].update(values)
+            else:
+                await self._async_poll_full(units)
+            if not self.cloud_available and self._transport_failure:
+                raise self._transport_failure
+            self._startup_units = None
+            self.startup_pending = False
+            return self._finalize_data()
+        except ConfigEntryAuthFailed:
+            raise
+        except Exception as error:
+            _LOGGER.debug("AlphaESS poll failed: %s", error)
             self.cloud_available = False
-            self._update_diagnostics()
-            return await self._fallback_to_local_data(error)
+            self.startup_pending = False
+            self._startup_units = None
+            self._startup_readings.clear()
+            self._last_full_poll = None
+            for serial in self.data:
+                self._cloud_by_serial[serial] = self._power_fresh[serial] = False
+            return await self._fallback_to_local_data(error, local=local)
+
+    async def _async_poll_full(self, units: list[dict]) -> None:
+        """Resolve schedules before overlaying settings; isolate each inverter."""
+        active = [unit for unit in units if not self._backed_off(unit["sysSn"])]
+        await self._async_refresh_periodic_schedules(active)
+        for index, unit in enumerate(active):
+            serial = unit["sysSn"]
+            try:
+                revision = self._schedule_write_revisions.get(serial, 0)
+                inverter = await self._fetch_inverter_data(
+                    serial, unit, get_ev=True,
+                    include_local_ip=(index == 0),
+                )
+                values = self._parse_inverter_data(inverter)
+                if self._should_read_legacy_schedule(serial):
+                    self._cache_legacy_state(serial, values, expected_revision=revision)
+                self._overlay_schedule_view(serial, values)
+                self.data[serial] = values
+                if not self.startup_pending:
+                    self._record_connectivity(serial, self._has_telemetry(inverter))
+            except ConfigEntryAuthFailed:
+                raise
+            except Exception as error:
+                _LOGGER.warning("Error fetching data for %s: %s", serial, error)
+                self._record_connectivity(serial, False)
+                self.data[serial] = self.parser.parse_basic_info(unit)
+
+        self.cloud_available = not units or any(
+            self._cloud_by_serial.get(unit["sysSn"], False) for unit in active
+        )
+        if self.cloud_available:
+            self._last_full_poll_utc = dt_util.utcnow().isoformat(timespec="seconds")
+            self._last_full_poll = time_mod.monotonic()
+            for unit in active:
+                if self._cloud_by_serial.get(unit["sysSn"]):
+                    self._last_full_by_serial[unit["sysSn"]] = self._last_full_poll_utc
+
+    async def _async_poll_fast(self) -> dict[str, dict[str, Any]]:
+        """Refresh one inverter, clearing failed channels instead of retaining old readings."""
+        self._last_poll_type = "fast"
+        serials = list(self.data)
+        if not serials:
+            return self._finalize_data()
+        serial = serials[self._fast_poll_index % len(serials)]
+        self._fast_poll_index += 1
+        if self._backed_off(serial):
+            return self._finalize_data()
+
+        values = self.data[serial]
+        unit = {"minv": values.get("Model")}
+        await self._fetch_power(serial, unit, fast=True)
+        await self._fetch_totals(serial, unit, fast=True)
+        if unit["minv"] not in LOWER_INVERTER_API_CALL_LIST:
+            for key in self.parser.parse_power_data({}):
+                values.pop(key, None)
+            for number in ("One", "Two", "Three", "Four"):
+                values.pop(getattr(AlphaESSNames, f"ElectricVehiclePower{number}"), None)
+            if unit["LastPower"]:
+                values.update(self.parser.parse_power_data(unit["LastPower"]))
+        for key in self.parser.parse_energy_data({}):
+            values.pop(key, None)
+        if unit["OneDateEnergy"]:
+            values.update(self.parser.parse_energy_data(unit["OneDateEnergy"]))
+
+        await self._fetch_fast_ev(serial)
+        self._record_connectivity(serial, self._has_telemetry(unit))
+        self.cloud_available = any(self._cloud_by_serial.get(sn, True) for sn in serials)
+        if not self.cloud_available and self._transport_failure:
+            raise self._transport_failure
+        return self._finalize_data()
 
     def _update_diagnostics(self) -> None:
         """Write poll diagnostic data into each inverter's data dict."""
         for serial in self.data:
+            last_power = self._last_power_update.get(serial)
+            self.data[serial]["Last Successful Power Update"] = last_power
+            self.data[serial]["Telemetry Stale"] = (
+                not self._power_fresh.get(serial, False) or last_power is None
+                or dt_util.utcnow() - last_power > 2 * self._full_poll_interval
+            )
+            self.data[serial]["Inverter Cloud Connectivity"] = self.inverter_cloud_available(serial)
+            if self.startup_pending and serial not in self._cloud_by_serial:
+                # The sibling has not been polled yet. Do not fire offline or
+                # stale-data automations before the first real attempt.
+                self.data[serial]["Telemetry Stale"] = None
+                self.data[serial]["Inverter Cloud Connectivity"] = None
             self.data[serial][AlphaESSNames.PollMode] = "alt" if self.alt_polling_mode else "normal"
             self.data[serial][AlphaESSNames.LastPollType] = self._last_poll_type
-            self.data[serial][AlphaESSNames.LastFullPoll] = self._last_full_poll_utc or "never"
+            self.data[serial][AlphaESSNames.LastFullPoll] = self._last_full_by_serial.get(serial, "never")
             self.data[serial][AlphaESSNames.PollTickCount] = self._poll_tick_count
             self.data[serial][AlphaESSNames.PeriodicScheduleRead] = (
                 self.get_periodic_read_state(serial)
@@ -3075,6 +3285,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         return {
             "fast_api_lane": self._fast_api_lane,
             "call_interval_seconds": self._call_interval(),
+            "shortened_read_waits": self._shortened_waits,
+            "startup_power_timing": self._startup_power_timing,
+            "read_wait_saved_seconds": round(self._read_wait_saved, 3),
+            "min_read_gap_seconds": self._min_read_gap,
+            "min_read_start_interval_seconds": self._min_read_interval,
             "throttle_multiplier": self.throttle_multiplier,
             "last_poll_type": self._last_poll_type,
             "last_full_poll": self._last_full_poll_utc or "never",
@@ -3138,38 +3353,71 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             }
         return deepcopy(self._diagnostics_schedule_snapshot)
 
+    async def _fetch_ev_data(self, serial: str, unit: dict) -> None:
+        """Read each charger by identity. The current limit is per household."""
+        self.extra_chargers.pop(serial, None)
+        try:
+            payload = await self._read(self.api.getEvChargerConfigList, serial)
+            rows = payload if isinstance(payload, list) else [payload]
+            chargers = {
+                row["evchargerSn"]: row for row in rows
+                if isinstance(row, dict) and isinstance(row.get("evchargerSn"), str) and row["evchargerSn"].strip()
+            }
+            if not chargers:
+                return
+            primary = self.primary_chargers.setdefault(serial, next(iter(chargers)))
+            if len(chargers) > 1 and serial not in self._multi_ev_warned:
+                self._multi_ev_warned.add(serial)
+                _LOGGER.info("Discovered %d EV chargers sharing one household current limit", len(chargers))
+            if primary in chargers:
+                unit["EVData"] = [chargers[primary], *(v for k, v in chargers.items() if k != primary)]
+            others = self.extra_chargers[serial] = {}
+            for sn, charger in chargers.items():
+                try:
+                    status = await self._read(self.api.getEvChargerStatusBySn, serial, sn)
+                except (aiohttp.ClientError, TimeoutError):
+                    status = None
+                if sn == primary:
+                    unit["EVStatus"] = status
+                else:
+                    others[sn] = self.parser.parse_ev_data(charger, {"EVStatus": status})
+            unit["EVCurrent"] = await self._read(self.api.getEvChargerCurrentsBySn, serial)
+        except ConfigEntryAuthFailed:
+            raise
+        except Exception:
+            _LOGGER.debug("Optional EV charger discovery failed", exc_info=True)
+
+    async def _fetch_fast_ev(self, serial: str) -> None:
+        """Update status using the serial requested, regardless of list order."""
+        for data in (self.data[serial], *self.extra_chargers.get(serial, {}).values()):
+            if ev_serial := data.get(AlphaESSNames.evchargersn):
+                payload = await self._read_channel(self.api.getEvChargerStatusBySn, serial, ev_serial)
+                status = self.parser.parse_ev_status(payload, ev_serial)
+                data[AlphaESSNames.evchargerstatus] = status
+                data[AlphaESSNames.evchargerstatusraw] = status
+
     async def _fetch_inverter_data(
         self,
         serial: str,
         unit: dict,
-        throttle_delay: float,
-        get_power: bool = False,
+        *,
         get_ev: bool = False,
         include_local_ip: bool = False,
     ) -> dict[str, Any]:
         """Fetch all API data for a single inverter by its serial number."""
-        today = dt_util.now().strftime("%Y-%m-%d")
-
-        unit["SumData"] = await self._read(self.api.getSumDataForCustomer, serial)
-        await asyncio.sleep(throttle_delay)
-
-        unit["OneDateEnergy"] = await self._read(self.api.getOneDateEnergyBySn, serial, today)
-        await asyncio.sleep(throttle_delay)
-
-        # Skip getLastPowerData for inverters that don't support it
-        if unit.get("minv") not in LOWER_INVERTER_API_CALL_LIST:
-            unit["LastPower"] = await self._read(self.api.getLastPowerData, serial)
-            await asyncio.sleep(throttle_delay)
+        # Reads and writes already share the rate-limit gate, including
+        # getESSList. Never sleep after a call that could be the last one.
+        if not self.startup_pending:
+            await self._fetch_power(serial, unit)
+            await self._fetch_totals(serial, unit)
 
         legacy_schedule = self._should_read_legacy_schedule(serial)
         reserve = self.reserve_enabled(serial)
         if legacy_schedule or reserve:
             async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
                 self._backup_reserves.pop(serial, None)
-                charge = await self._read(self.api.getChargeConfigInfo, serial)
-                await asyncio.sleep(throttle_delay)
-                discharge = await self._read(self.api.getDisChargeConfigInfo, serial)
-                await asyncio.sleep(throttle_delay)
+                charge = await self._read_channel(self.api.getChargeConfigInfo, serial)
+                discharge = await self._read_channel(self.api.getDisChargeConfigInfo, serial)
                 if legacy_schedule:
                     if self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY:
                         try:
@@ -3194,42 +3442,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     else:
                         self._backup_reserves[serial] = config["batUseCap"]
 
-        if get_power:
-            unit["OneDayPower"] = await self._read(self.api.getOneDayPowerBySn, serial, today)
-            await asyncio.sleep(throttle_delay)
-
         if get_ev:
-            try:
-                unit["EVData"] = await self._read(self.api.getEvChargerConfigList, serial)
-                await asyncio.sleep(throttle_delay)
-                if unit["EVData"]:
-                    ev_list = unit["EVData"]
-                    if (
-                        isinstance(ev_list, list)
-                        and len(ev_list) > 1
-                        and serial not in self._multi_ev_warned
-                    ):
-                        self._multi_ev_warned.add(serial)
-                        _LOGGER.warning(
-                            "AlphaESS returned %s EV chargers for %s; this integration "
-                            "currently exposes only the first charger",
-                            len(ev_list), serial,
-                        )
-                    ev_item = ev_list[0] if isinstance(ev_list, list) else ev_list
-                    ev_serial = ev_item.get("evchargerSn")
-                    if ev_serial:
-                        unit["EVStatus"] = await self._read(
-                            self.api.getEvChargerStatusBySn, serial, ev_serial)
-                        await asyncio.sleep(throttle_delay)
-                        unit["EVCurrent"] = await self._read(
-                            self.api.getEvChargerCurrentsBySn, serial)
-                        await asyncio.sleep(throttle_delay)
-            except asyncio.CancelledError:
-                raise
-            except ConfigEntryAuthFailed:
-                raise
-            except Exception:
-                _LOGGER.debug("Failed to fetch EV data for %s", serial, exc_info=True)
+            await self._fetch_ev_data(serial, unit)
 
         # Include local IP data if available and this is the first inverter
         if include_local_ip and self.api.ipaddress:
@@ -3254,89 +3468,53 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             unit.pop("DisChargeConfig", None)
         return unit
 
-    async def _fetch_per_inverter_local_data(self) -> None:
-        """Fetch local IP data for each inverter that has a configured IP.
+    async def _fetch_per_inverter_local_data(self, target: dict[str, dict] | None = None) -> None:
+        """Read independent loggers without mutating the shared client's address."""
+        data = self.data if target is None else target
 
-        Temporarily sets the API client's ipaddress for each call under a lock
-        (the client instance is shared), then resets it to None.
-        """
-        for serial, ip in self.ip_address_map.items():
-            if not ip or serial not in self.data:
-                continue
+        async def fetch(serial: str, ip: str) -> None:
+            try:
+                raw = await self.api.async_get_local_data(ip)
+                self._record_local_raw(serial, ip, raw)
+                if raw:
+                    data[serial].update(self.parser.parse_local_ip_data({"ip": ip, **raw}))
+            except Exception as err:
+                _LOGGER.debug("Could not fetch local logger data for %s: %s", serial, err)
 
-            # Skip if cloud API already provided LocalIPData for this inverter
-            if self.data[serial].get(AlphaESSNames.localIP):
-                continue
-
-            async with self._local_ip_lock:
-                try:
-                    self.api.ipaddress = ip
-                    local_ip_raw = await self.api.getIPData()
-                    self._record_local_raw(serial, ip, local_ip_raw)
-                    if local_ip_raw:
-                        local_ip_data = {"ip": ip, **local_ip_raw}
-                        parsed = self.parser.parse_local_ip_data(local_ip_data)
-                        self.data[serial].update(parsed)
-                        _LOGGER.debug("Fetched local IP data for %s from %s", serial, ip)
-                except Exception as error:
-                    _LOGGER.debug("Could not fetch local IP data for %s from %s: %s", serial, ip, error)
-                finally:
-                    self.api.ipaddress = None
+        await asyncio.gather(*(
+            fetch(serial, ip) for serial, ip in self.ip_address_map.items()
+            if ip and serial in data and not data[serial].get(AlphaESSNames.localIP)
+        ))
 
     async def _fallback_to_local_data(
-        self, original_error: Exception | None = None
-    ) -> dict[str, dict[str, Any]] | None:
-        """Attempt to fetch local IP data when cloud API is unavailable.
-
-        Uses per-inverter IP addresses from subentry configuration.
-        Cloud sensor keys are removed so those entities become unavailable.
-        Local IP sensor keys are kept with fresh data.
-
-        Raises UpdateFailed when no data source is available at all, so
-        HA marks the update as failed instead of silently keeping stale data.
-        """
-        has_any_local_ip = any(ip for ip in self.ip_address_map.values() if ip)
-
-        if not has_any_local_ip:
-            _LOGGER.debug("No local IP configured for any inverter")
-            raise UpdateFailed(
-                f"Cloud API unavailable and no local IP configured: {original_error}"
+        self, original_error: Exception | None = None, *, local: dict[str, dict] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Keep only local logger fields, reusing any concurrent reads from this poll."""
+        failure_type = _Unreachable if isinstance(
+            original_error, (aiohttp.ClientConnectionError, OSError)
+        ) else UpdateFailed
+        retry_after = max(0.0, self._api_retry_at - time_mod.monotonic()) or None
+        if not any(self.ip_address_map.values()):
+            raise failure_type(
+                f"Cloud API unavailable and no local IP configured: {original_error}", retry_after=retry_after,
             ) from original_error
 
-        any_success = False
+        self.cloud_available = False
+        for serial, subentry_id in self._inverter_subentry_map.items():
+            if subentry := self.entry.subentries.get(subentry_id):
+                self.data.setdefault(serial, {"Model": subentry.data.get(CONF_INVERTER_MODEL)})
+        if local is None:
+            local = {serial: {} for serial, ip in self.ip_address_map.items() if ip}
+            await self._fetch_per_inverter_local_data(local)
+        for serial in self.data.keys() | local.keys():
+            self._cloud_by_serial[serial] = self._power_fresh[serial] = False
+            model = self.data.get(serial, {}).get("Model")
+            self.data[serial] = {"Model": model, **local.get(serial, {})}
 
-        for serial, ip in self.ip_address_map.items():
-            if not ip:
-                # No IP for this inverter - clear cloud data but keep model
-                if serial in self.data:
-                    model = self.data[serial].get("Model")
-                    self.data[serial] = {"Model": model}
-                continue
-
-            async with self._local_ip_lock:
-                try:
-                    self.api.ipaddress = ip
-                    local_ip_raw = await self.api.getIPData()
-                    self._record_local_raw(serial, ip, local_ip_raw)
-                    parsed = self.parser.parse_local_ip_data({"ip": ip, **local_ip_raw}) if local_ip_raw else {}
-                    model = self.data.get(serial, {}).get("Model")
-                    self.data[serial] = {"Model": model, **parsed}
-                    if parsed:
-                        any_success = True
-                        _LOGGER.info("Cloud unavailable - using local data for %s from %s", serial, ip)
-                except Exception as error:
-                    _LOGGER.warning("Local IP fetch failed for %s (%s): %s", serial, ip, error)
-                    model = self.data.get(serial, {}).get("Model")
-                    self.data[serial] = {"Model": model}
-                finally:
-                    self.api.ipaddress = None
-
-        if not any_success:
-            _LOGGER.warning("Cloud API unavailable and all local IP fetches failed")
-            raise UpdateFailed(
-                f"Cloud API unavailable and all local IP fetches failed: {original_error}"
+        if not any(local.values()):
+            raise failure_type(
+                f"Cloud API unavailable and all local IP fetches failed: {original_error}", retry_after=retry_after,
             ) from original_error
-
         return self._finalize_data()
 
     def _parse_inverter_data(self, invertor: dict) -> dict[str, Any]:
@@ -3367,8 +3545,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         # Add power data
         power_data = invertor.get("LastPower", {})
         if power_data:
-            one_day_power = invertor.get("OneDayPower", {})
-            data.update(self.parser.parse_power_data(power_data, one_day_power))
+            data.update(self.parser.parse_power_data(power_data))
+        elif invertor.get("minv") in LOWER_INVERTER_API_CALL_LIST:
+            if (soc := invertor.get("LimitedSOC")) is not None:
+                data[AlphaESSNames.StateOfCharge] = soc
 
         # Schedule configuration (times, cutoffs, enable flags, Charging
         # Range) is owned by _put_schedule_state via the periodic overlay.
