@@ -1,8 +1,6 @@
 """Power direction, availability, schedule and EV diagnostics use cached data."""
 
-import json
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +12,6 @@ from custom_components.alphaess import telemetry
 from custom_components.alphaess.const import (
     CONF_CONTROL_PROFILE,
     CONF_SERIAL_NUMBER,
-    CONF_USE_HA_ENTITY_IDS,
     PROFILE_SELF_CONSUMPTION_PLUS,
     SUBENTRY_TYPE_INVERTER,
 )
@@ -57,7 +54,7 @@ def _entities(entry):
     return {e._key: e for e in entities}
 
 
-def test_the_nineteen_entities_have_stable_ids_defaults_and_translations(account, mock_api):
+def test_the_nineteen_entities_have_distinct_ids_and_expected_defaults(account, mock_api):
     legacy = _entities(account)
     assert len(legacy) == len({e.unique_id for e in legacy.values()}) == 19
     assert {key for key, entity in legacy.items() if entity.entity_registry_enabled_default} == {
@@ -65,21 +62,10 @@ def test_the_nineteen_entities_have_stable_ids_defaults_and_translations(account
         "battery_operating_state", "inverter_cloud_connectivity", "telemetry_stale",
         "ev_connected", "ev_charging", "ev_charger_fault",
     }
-    account.options[CONF_USE_HA_ENTITY_IDS] = True
-    native = _entities(account)
-    translations = json.loads(
-        (Path(telemetry.__file__).parent / "translations" / "en.json").read_text(encoding="utf8")
-    )["entity"]
     for key, entity in legacy.items():
         platform = "binary_sensor" if isinstance(entity, BinarySensorEntity) else "sensor"
         assert entity.entity_id == f"{platform}.{SERIAL.lower()}_{key}"
-        assert native[key].entity_id is None
-        assert native[key].unique_id == entity.unique_id
-        assert native[key].has_entity_name
-        translated = translations[platform][native[key].translation_key]
-        assert translated["name"].lower() == entity._name.lower()
-        if entity.device_class == SensorDeviceClass.ENUM:
-            assert set(translated["state"]) == set(entity.options)
+        assert entity.translation_key == key
         if key.endswith("_power"):
             assert entity.device_class == SensorDeviceClass.POWER
             assert entity.state_class == SensorStateClass.MEASUREMENT

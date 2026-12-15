@@ -36,11 +36,6 @@ class TestDataProcessor:
         assert DataProcessor.safe_get(None, "a", "d") == "d"
         assert DataProcessor.safe_get({}, "missing") is None
 
-    def test_safe_calculate(self):
-        assert DataProcessor.safe_calculate(10.0, 4.0) == 6.0
-        assert DataProcessor.safe_calculate(None, 4.0) is None
-        assert DataProcessor.safe_calculate(10.0, None) is None
-
 
 class TestTimeHelper:
     def test_get_rounded_time_format(self):

@@ -27,24 +27,21 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, UnitOfPower
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import (
-    CONF_USE_HA_ENTITY_IDS,
-    EV_CHARGER_STATE_KEYS,
-    LOWER_INVERTER_API_CALL_LIST,
-    PROFILE_AUTOMATIC,
-    PROFILE_LEGACY_SCHEDULE_ON_NULL,
-    PROFILE_PRICE_BASED,
-    PROFILE_SELF_CONSUMPTION_PLUS,
-    PROFILE_SELF_CONSUMPTION_RESERVE,
-)
+from .const import CONTROL_PROFILES, EV_CHARGER_STATE_KEYS, LOWER_INVERTER_API_CALL_LIST
 from .coordinator import PERIODIC_READ_UNKNOWN, AlphaESSDataUpdateCoordinator
 from .entity import configure_entity_identity
 from .enums import AlphaESSNames as N
 
-_PROFILES = [
-    PROFILE_AUTOMATIC, PROFILE_PRICE_BASED, PROFILE_SELF_CONSUMPTION_PLUS,
-    PROFILE_SELF_CONSUMPTION_RESERVE, PROFILE_LEGACY_SCHEDULE_ON_NULL,
-]
+
+def _diagnostic(
+    key: str, device_class: SensorDeviceClass | None = None, *, options: list[str] | None = None,
+) -> SensorEntityDescription:
+    """Build an optional inverter diagnostic using its existing display name."""
+    return SensorEntityDescription(
+        key=key, name=key.replace("_", " ").title(), device_class=device_class, options=options,
+        entity_category=EntityCategory.DIAGNOSTIC, entity_registry_enabled_default=False,
+    )
+
 
 # Grid power is positive on import. Battery power is positive on discharge.
 _DIRECTIONS = {
@@ -68,34 +65,15 @@ _POWER_SENSORS = (
     ),
 )
 _DIAGNOSTIC_SENSORS = (
-    SensorEntityDescription(
-        key="last_successful_power_update", name="Last Successful Power Update",
-        device_class=SensorDeviceClass.TIMESTAMP, entity_category=EntityCategory.DIAGNOSTIC,
-        entity_registry_enabled_default=False,
+    _diagnostic("last_successful_power_update", SensorDeviceClass.TIMESTAMP),
+    _diagnostic("configured_battery_control_profile", SensorDeviceClass.ENUM, options=CONTROL_PROFILES),
+    _diagnostic(
+        "schedule_data_source", SensorDeviceClass.ENUM,
+        options=["periodic", "legacy_backup", "legacy_override", "none"],
     ),
-    SensorEntityDescription(
-        key="configured_battery_control_profile", name="Configured Battery Control Profile",
-        device_class=SensorDeviceClass.ENUM, options=_PROFILES,
-        entity_category=EntityCategory.DIAGNOSTIC, entity_registry_enabled_default=False,
-    ),
-    SensorEntityDescription(
-        key="schedule_data_source", name="Schedule Data Source",
-        device_class=SensorDeviceClass.ENUM, options=["periodic", "legacy_backup", "legacy_override", "none"],
-        entity_category=EntityCategory.DIAGNOSTIC, entity_registry_enabled_default=False,
-    ),
-    SensorEntityDescription(
-        key="schedule_cycle_type", name="Schedule Cycle Type",
-        device_class=SensorDeviceClass.ENUM, options=["daily", "weekly"],
-        entity_category=EntityCategory.DIAGNOSTIC, entity_registry_enabled_default=False,
-    ),
-    SensorEntityDescription(
-        key="charge_period_count", name="Charge Period Count",
-        entity_category=EntityCategory.DIAGNOSTIC, entity_registry_enabled_default=False,
-    ),
-    SensorEntityDescription(
-        key="discharge_period_count", name="Discharge Period Count",
-        entity_category=EntityCategory.DIAGNOSTIC, entity_registry_enabled_default=False,
-    ),
+    _diagnostic("schedule_cycle_type", SensorDeviceClass.ENUM, options=["daily", "weekly"]),
+    _diagnostic("charge_period_count"),
+    _diagnostic("discharge_period_count"),
 )
 _BATTERY_BINARY = (
     BinarySensorEntityDescription(
@@ -177,10 +155,9 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
         primary = coordinator.data[serial].get(N.evchargersn)
         prefix = serial if ev_serial == primary else identity
         entity_id_format = BINARY_ID if isinstance(self, BinarySensorEntity) else SENSOR_ID
+        # Translate enum states even when using compatibility IDs.
+        self._attr_translation_key = self._key
         configure_entity_identity(self, entry, prefix, self._name, entity_id_format)
-        if not entry.options.get(CONF_USE_HA_ENTITY_IDS):
-            # The compatibility ID does not prevent translating enum states.
-            self._attr_translation_key = self._key
 
     @property
     def available(self) -> bool:
@@ -203,7 +180,7 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
             return timestamp if isinstance(timestamp, datetime) and timestamp.tzinfo is not None else None
         if key == "configured_battery_control_profile":
             profile = coordinator.control_profile(serial)
-            return profile if profile in _PROFILES else None
+            return profile if profile in CONTROL_PROFILES else None
         if key == "pending_schedule_changes":
             return coordinator.has_schedule_draft(serial)
 

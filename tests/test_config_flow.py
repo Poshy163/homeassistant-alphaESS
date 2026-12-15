@@ -275,10 +275,10 @@ class TestOptionsFlow:
         assert result["data"][CONF_USE_HA_ENTITY_IDS] is True
 
     async def test_save_preserves_internal_flags(self):
-        handler = self._make(options={"_ev_entity_cleanup_done": True})
+        handler = self._make(options={"_needs_device_cleanup": True})
         result = await handler.async_step_init({"scan_interval_seconds": 120})
         assert result["type"] == "create_entry"
-        assert result["data"]["_ev_entity_cleanup_done"] is True
+        assert result["data"]["_needs_device_cleanup"] is True
         assert result["data"]["scan_interval_seconds"] == 120
 
     @pytest.mark.parametrize("stored", [None, False, True])

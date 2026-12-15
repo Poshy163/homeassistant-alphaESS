@@ -230,13 +230,6 @@ class DataProcessor:
             return default
         return DataProcessor.process_value(dictionary.get(key), default)
 
-    @staticmethod
-    def safe_calculate(val1: float | None, val2: float | None) -> float | None:
-        """Safely calculate difference between two values."""
-        if val1 is None or val2 is None:
-            return None
-        return val1 - val2
-
 
 class TimeHelper:
     """Helper class for time-related operations."""
@@ -289,7 +282,7 @@ class InverterDataParser:
         """Parse local IP system data."""
         if not isinstance(local_ip_data, dict):
             return {}
-        # getIPData returns two independent results; either can be null.
+        # The two local logger requests can fail independently.
         status = local_ip_data.get("status")
         device_info = local_ip_data.get("device_info")
         status = status if isinstance(status, dict) else {}
@@ -598,7 +591,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         # Store inverter info as instance state (no more globals)
         self.model_list = inverter_models or []
         self.inverter_count = len(self.model_list)
-        self.LOCAL_INVERTER_COUNT = 0 if self.inverter_count <= 1 else self.inverter_count
 
         # Fallback spacing applies to every model on this account.
         self.throttle_multiplier = float(MIN_API_CALL_INTERVAL_SECONDS)
@@ -1494,13 +1486,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         serial: str,
         data: dict[str, Any],
         *,
-        expected_revision: int | None = None,
+        expected_revision: int,
     ) -> None:
         """Retain complete legacy snapshots from successful backup-mode polls."""
-        if (
-            expected_revision is not None
-            and self._schedule_write_revisions.get(serial, 0) != expected_revision
-        ):
+        if self._schedule_write_revisions.get(serial, 0) != expected_revision:
             _LOGGER.debug(
                 "Ignoring a legacy schedule poll for %s that started before a write",
                 serial,
@@ -1713,15 +1702,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         data[AlphaESSNames.ChargeRange] = (
             f"{discharge['batUseCap']}% - {charge['batHighCap']}%"
         )
-        # Whether either recorded schedule flag is enabled. This deliberately
-        # says nothing about the inverter's working mode: OpenAPI exposes no
-        # authoritative working-mode endpoint.
-        grid_flag, dis_flag = charge["gridCharge"], discharge["ctrDis"]
-        data[AlphaESSNames.ScheduleFlagsEnabled] = (
-            None
-            if grid_flag is None and dis_flag is None
-            else int(grid_flag or 0) == 1 or int(dis_flag or 0) == 1
-        )
 
     def _overlay_schedule_view(self, serial: str, data: dict[str, Any]) -> None:
         """Keep drafts/periodic state from being reset by a stale legacy poll."""
@@ -1738,14 +1718,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         except ScheduleWriteError:
             return
         self._put_schedule_state(data, state)
-        # This diagnostic reflects recorded remote intent, not an open draft
-        # and not the inverter's working mode.
-        committed = self._recorded_enable_flags(serial)
-        data[AlphaESSNames.ScheduleFlagsEnabled] = (
-            None
-            if committed is None
-            else committed[0] == 1 or committed[1] == 1
-        )
+        # The diagnostic reflects recorded intent even while editing a draft.
+        data[AlphaESSNames.ScheduleFlagsEnabled] = self.recorded_schedule_flags_enabled(serial)
 
     def _note_schedule_surface(self, serial: str) -> None:
         """Log schedule-surface capability changes once.
@@ -1996,27 +1970,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             return None
         return {"gridChargeCycle": int(grid), "ctrDisCycle": int(dis)}
 
-    def _recorded_enable_flags(self, serial: str) -> tuple[int, int] | None:
-        """Return the recorded flags, without inferring inverter mode."""
-        if self.has_periodic_schedule_snapshot(serial):
-            intent = self._periodic_enable_intent.get(serial) or {}
-            grid, dis = intent.get("gridChargeCycle"), intent.get("ctrDisCycle")
-            if grid is None or dis is None:
-                return None
-            return (int(grid), int(dis))
-        if self.is_legacy_backup_active(serial):
-            cached = self._legacy_schedules.get(serial, {})
-            if all(side in cached for side in ("charge", "discharge")):
-                return (
-                    int(cached["charge"]["gridCharge"]),
-                    int(cached["discharge"]["ctrDis"]),
-                )
-        return None
-
     def recorded_schedule_flags_enabled(self, serial: str) -> bool | None:
-        """Return whether either recorded flag is on, not working mode."""
-        flags = self._recorded_enable_flags(serial)
-        return None if flags is None else flags[0] == 1 or flags[1] == 1
+        """Report recorded intent only when both remote flags are known."""
+        grid = self.recorded_schedule_flag(serial, "gridCharge")
+        discharge = self.recorded_schedule_flag(serial, "ctrDis")
+        return None if grid is None or discharge is None else grid == 1 or discharge == 1
 
     def recorded_schedule_flag(self, serial: str, key: str) -> int | None:
         """Return one recorded enable flag for persisted entity attributes."""
@@ -2188,6 +2146,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         if serial in self.data:
             fields: dict[str, Any] = {}
             self._put_schedule_state(fields, state)
+            self.data[serial].pop(AlphaESSNames.ScheduleFlagsEnabled, None)
             for key in fields:
                 self.data[serial].pop(key, None)
 
@@ -2602,7 +2561,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     charge=charge,
                     discharge=discharge,
                     expected_legacy=expected_legacy,
-                    clear_all=clear_all,
                     require_both=fresh_legacy_override,
                 )
                 return
@@ -2687,8 +2645,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 dischargeTimeList=periodic_proposed["dischargeTimeList"],
                 **enable,
             )
-        except asyncio.CancelledError:
-            raise
         except AlphaESSApiError as err:
             if err.code == PERIODIC_NOT_ENTITLED:
                 self._periodic_write_denied.add(serial)
@@ -2746,7 +2702,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         charge: dict[str, Any] | None,
         discharge: dict[str, Any] | None,
         expected_legacy: dict[str, dict[str, Any]] | None,
-        clear_all: bool,
         require_both: bool = False,
     ) -> None:
         """Read-modify-write the legacy backup stores.
@@ -2789,8 +2744,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 legacy_current[side] = self._normalise_legacy_side(
                     side, await self._call_cloud_api(method, serial), validate_values=require_both
                 )
-            except asyncio.CancelledError:
-                raise
             except Exception as err:
                 if require_both:
                     self._expire_legacy_override(serial)
@@ -2847,8 +2800,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 self._legacy_schedules.setdefault(serial, {})[side] = deepcopy(
                     legacy_proposed[side]
                 )
-            except asyncio.CancelledError:
-                raise
             except Exception as err:
                 errors[side] = err
                 if not isinstance(err, (AlphaESSApiError, ScheduleConflictError)):
@@ -3130,14 +3081,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Resolve schedules before overlaying settings; isolate each inverter."""
         active = [unit for unit in units if not self._backed_off(unit["sysSn"])]
         await self._async_refresh_periodic_schedules(active)
-        for index, unit in enumerate(active):
+        for unit in active:
             serial = unit["sysSn"]
             try:
                 revision = self._schedule_write_revisions.get(serial, 0)
-                inverter = await self._fetch_inverter_data(
-                    serial, unit, get_ev=True,
-                    include_local_ip=(index == 0),
-                )
+                inverter = await self._fetch_inverter_data(serial, unit)
                 values = self._parse_inverter_data(inverter)
                 if self._should_read_legacy_schedule(serial):
                     self._cache_legacy_state(serial, values, expected_revision=revision)
@@ -3396,14 +3344,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 data[AlphaESSNames.evchargerstatus] = status
                 data[AlphaESSNames.evchargerstatusraw] = status
 
-    async def _fetch_inverter_data(
-        self,
-        serial: str,
-        unit: dict,
-        *,
-        get_ev: bool = False,
-        include_local_ip: bool = False,
-    ) -> dict[str, Any]:
+    async def _fetch_inverter_data(self, serial: str, unit: dict) -> dict[str, Any]:
         """Fetch all API data for a single inverter by its serial number."""
         # Reads and writes already share the rate-limit gate, including
         # getESSList. Never sleep after a call that could be the last one.
@@ -3442,24 +3383,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     else:
                         self._backup_reserves[serial] = config["batUseCap"]
 
-        if get_ev:
-            await self._fetch_ev_data(serial, unit)
-
-        # Include local IP data if available and this is the first inverter
-        if include_local_ip and self.api.ipaddress:
-            try:
-                ip_data = await self.api.getIPData()
-                self._record_local_raw(serial, self.api.ipaddress, ip_data)
-                if ip_data:
-                    unit["LocalIPData"] = {
-                        "type": "local_ip_data",
-                        "ip": self.api.ipaddress,
-                        **ip_data,
-                    }
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                _LOGGER.debug("Failed to fetch local IP data", exc_info=True)
+        await self._fetch_ev_data(serial, unit)
 
         if not self._should_read_legacy_schedule(serial):
             # A concurrent pre-write GET can change the selected store while
@@ -3468,9 +3392,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             unit.pop("DisChargeConfig", None)
         return unit
 
-    async def _fetch_per_inverter_local_data(self, target: dict[str, dict] | None = None) -> None:
+    async def _fetch_per_inverter_local_data(self, data: dict[str, dict]) -> None:
         """Read independent loggers without mutating the shared client's address."""
-        data = self.data if target is None else target
 
         async def fetch(serial: str, ip: str) -> None:
             try:
@@ -3483,7 +3406,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
         await asyncio.gather(*(
             fetch(serial, ip) for serial, ip in self.ip_address_map.items()
-            if ip and serial in data and not data[serial].get(AlphaESSNames.localIP)
+            if ip and serial in data
         ))
 
     async def _fallback_to_local_data(
@@ -3521,11 +3444,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Parse all data for a single inverter."""
         # Start with basic info
         data = self.parser.parse_basic_info(invertor)
-
-        # Add LocalIPData if available
-        local_ip_data = invertor.get("LocalIPData", {})
-        if local_ip_data:
-            data.update(self.parser.parse_local_ip_data(local_ip_data))
 
         # Add EV data if available
         ev_data = invertor.get("EVData", {})

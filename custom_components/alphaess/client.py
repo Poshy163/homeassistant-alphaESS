@@ -130,10 +130,6 @@ class AlphaESSClient(alphaess):
         """Bind the system identified by the verification code."""
         await self._bind_request("bindSn", {"sysSn": sysSn, "code": code})
 
-    async def getIPData(self) -> dict[str, Any]:
-        """Retain the client library's single-logger API."""
-        return await self.async_get_local_data(self.ipaddress)
-
     async def async_get_local_data(self, ip: str) -> dict[str, Any]:
         """Read independent logger resources without creating another session."""
         url = URL.build(scheme="http", host=ip, path="/config")

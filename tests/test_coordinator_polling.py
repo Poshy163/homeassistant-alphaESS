@@ -72,21 +72,11 @@ def _make_entry_with_subentries():
 
 
 class TestCoordinatorInit:
-    def test_throttle_enabled_for_modern_inverters(self, make_coordinator):
-        coordinator = make_coordinator(models=["SMILE5-INV", "SMILE-T10-HV-INV"])
+    @pytest.mark.parametrize("models", [["SMILE5-INV", "SMILE-T10-HV-INV"], ["Storion-S5"], []])
+    def test_throttle_applies_to_all_models(self, make_coordinator, models):
+        coordinator = make_coordinator(models=models)
         assert coordinator.has_throttle is True
-        assert coordinator.inverter_count == 2
-        assert coordinator.LOCAL_INVERTER_COUNT == 2
-
-    def test_throttle_enabled_for_lower_inverters(self, make_coordinator):
-        coordinator = make_coordinator(models=["Storion-S5"])
-        assert coordinator.has_throttle is True
-        assert coordinator.LOCAL_INVERTER_COUNT == 0
-
-    def test_no_models(self, make_coordinator):
-        coordinator = make_coordinator(models=[])
-        assert coordinator.has_throttle is True
-        assert coordinator.inverter_count == 0
+        assert coordinator.inverter_count == len(models)
 
     def test_subentry_maps(self, make_coordinator):
         entry = _make_entry_with_subentries()
@@ -618,11 +608,12 @@ class TestNormalPolling:
         assert data[SERIAL]["Model"] == "SMILE5-INV"
 
     async def test_local_ip_fetch_during_normal_poll(self, make_coordinator, mock_api):
-        coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
+        coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5", "unbound": "192.168.1.6", "unset": None})
         _configure_success_api(mock_api)
         mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
 
         data = await coordinator._async_update_data()
+        mock_api.async_get_local_data.assert_awaited_once_with("192.168.1.5")
         assert data[SERIAL][AlphaESSNames.localIP] == "192.168.1.5"
         assert mock_api.ipaddress is None
 
@@ -698,42 +689,6 @@ class TestFetchInverterData:
         coordinator = make_coordinator()
         _configure_success_api(mock_api)
         mock_api.getEvChargerConfigList.side_effect = asyncio.CancelledError
-
-        with pytest.raises(asyncio.CancelledError):
-            await coordinator._async_update_data()
-
-    async def test_include_local_ip_from_client(self, make_coordinator, mock_api):
-        coordinator = make_coordinator()
-        _configure_success_api(mock_api)
-        mock_api.ipaddress = "10.0.0.2"
-        mock_api.getIPData.return_value = {"status": {"devstatus": 1}}
-
-        data = await coordinator._async_update_data()
-        assert data[SERIAL][AlphaESSNames.localIP] == "10.0.0.2"
-
-    async def test_include_local_ip_empty_payload(self, make_coordinator, mock_api):
-        coordinator = make_coordinator()
-        _configure_success_api(mock_api)
-        mock_api.ipaddress = "10.0.0.2"
-        mock_api.getIPData.return_value = None
-
-        data = await coordinator._async_update_data()
-        assert AlphaESSNames.localIP not in data[SERIAL]
-
-    async def test_include_local_ip_error_swallowed(self, make_coordinator, mock_api):
-        coordinator = make_coordinator()
-        _configure_success_api(mock_api)
-        mock_api.ipaddress = "10.0.0.2"
-        mock_api.getIPData.side_effect = OSError("unreachable")
-
-        data = await coordinator._async_update_data()
-        assert SERIAL in data
-
-    async def test_include_local_ip_cancelled_propagates(self, make_coordinator, mock_api):
-        coordinator = make_coordinator()
-        _configure_success_api(mock_api)
-        mock_api.ipaddress = "10.0.0.2"
-        mock_api.getIPData.side_effect = asyncio.CancelledError
 
         with pytest.raises(asyncio.CancelledError):
             await coordinator._async_update_data()
@@ -955,48 +910,22 @@ class TestAltPolling:
 
 
 class TestLocalDataFetch:
-    async def test_skip_serial_not_in_data(self, make_coordinator, mock_api):
+    @pytest.mark.parametrize("result", [None, OSError("down")])
+    async def test_failed_logger_keeps_cloud_data(self, make_coordinator, mock_api, result):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
-        coordinator.data = {}
-        await coordinator._fetch_per_inverter_local_data()
-        mock_api.async_get_local_data.assert_not_awaited()
+        _configure_success_api(mock_api)
+        mock_api.async_get_local_data.side_effect = [result]
 
-    async def test_skip_no_ip(self, make_coordinator, mock_api):
-        coordinator = make_coordinator(ip_map={SERIAL: None})
-        coordinator.data = {SERIAL: {}}
-        await coordinator._fetch_per_inverter_local_data()
-        mock_api.async_get_local_data.assert_not_awaited()
+        data = await coordinator._async_update_data()
+        mock_api.async_get_local_data.assert_awaited_once_with("192.168.1.5")
+        assert data[SERIAL]["Model"] == "SMILE5-INV"
+        assert AlphaESSNames.localIP not in data[SERIAL]
 
-    async def test_skip_if_cloud_provided_local_ip(self, make_coordinator, mock_api):
+    async def test_local_cancellation_propagates(self, make_coordinator, mock_api):
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
-        coordinator.data = {SERIAL: {AlphaESSNames.localIP: "10.0.0.9"}}
-        await coordinator._fetch_per_inverter_local_data()
-        mock_api.async_get_local_data.assert_not_awaited()
-
-    async def test_fetch_success(self, make_coordinator, mock_api):
-        coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
-        coordinator.data = {SERIAL: {}}
-        mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
-
-        await coordinator._fetch_per_inverter_local_data()
-        assert coordinator.data[SERIAL][AlphaESSNames.localIP] == "192.168.1.5"
-        assert mock_api.ipaddress is None
-
-    async def test_fetch_empty_payload(self, make_coordinator, mock_api):
-        coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
-        coordinator.data = {SERIAL: {}}
-        mock_api.async_get_local_data.return_value = None
-
-        await coordinator._fetch_per_inverter_local_data()
-        assert AlphaESSNames.localIP not in coordinator.data[SERIAL]
-
-    async def test_fetch_error_swallowed(self, make_coordinator, mock_api):
-        coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.5"})
-        coordinator.data = {SERIAL: {}}
-        mock_api.async_get_local_data.side_effect = OSError("down")
-
-        await coordinator._fetch_per_inverter_local_data()
-        assert mock_api.ipaddress is None
+        mock_api.async_get_local_data.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await coordinator._fetch_per_inverter_local_data({SERIAL: {}})
 
 
 class TestFallbackToLocal:

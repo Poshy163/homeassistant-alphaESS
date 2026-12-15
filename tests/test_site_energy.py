@@ -1,15 +1,11 @@
-"""Calendar, Recorder and discovery regression tests."""
+"""Calendar and Recorder regression tests."""
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 from homeassistant.components.sensor import SensorStateClass
-from homeassistant.config_entries import ConfigEntryState
-from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryError
 
-from custom_components.alphaess import async_setup_entry
-from custom_components.alphaess.coordinator import AlphaESSDataUpdateCoordinator
 from custom_components.alphaess.energy import (
     RESET_AFTER,
     async_load_time_zones,
@@ -22,8 +18,7 @@ from custom_components.alphaess.sensor import DATED_TOTALS, AlphaESSSensor
 from custom_components.alphaess.sensorlist import FULL_SENSOR_DESCRIPTIONS, LOCAL_IP_SYSTEM_SENSORS
 
 from .conftest import FakeEntry
-from .test_init import SERIAL, FakeCoordinator, _inverter_subentry
-from .test_init import setup_env as setup_env
+from .test_coordinator_polling import SERIAL
 
 
 def site(zone):
@@ -68,6 +63,7 @@ async def test_both_rollovers_follow_the_inverter_calendar(make_coordinator, fre
     )
     assert not sensors[N.SolarToBattery].available and not sensors[N.SolarToLoad].available
     assert sensors[N.DailyGridCharge].native_value == 0.7
+    assert energy_difference(0.3, 0.2) == 0.1
 
 
 async def test_calendar_dst_and_invalid_zone():
@@ -82,41 +78,3 @@ async def test_calendar_dst_and_invalid_zone():
 def test_invalid_energy_never_becomes_a_reading(value):
     assert energy_difference(value, 0) is None
     assert energy_difference(0, value) is None
-    assert energy_difference(0.3, 0.2) == 0.1
-
-
-async def test_local_discovery_fallback_and_invalid_response(setup_env, monkeypatch):
-    hass, api = setup_env
-    sub = _inverter_subentry(ip="192.0.2.1")
-    entry = FakeEntry(subentries={sub.subentry_id: sub})
-    api.getESSList.return_value = None
-    with pytest.raises(ConfigEntryNotReady):
-        await async_setup_entry(hass, entry)
-    api.getESSList.side_effect = TimeoutError
-    FakeCoordinator.next_cloud_available = False
-    await async_setup_entry(hass, entry)
-    entry.runtime_data.enable_staged_startup.assert_called_once_with(discovery_failed=True)
-    entry.runtime_data.set_prefetched_ess_list.assert_not_called()
-
-    # Real coordinator with a fake transport. Core must be able to publish
-    # the entry before the permissions and EV requests are dispatched.
-    class Immediate(AlphaESSDataUpdateCoordinator):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.throttle_multiplier = 0
-
-    monkeypatch.setattr("custom_components.alphaess.AlphaESSDataUpdateCoordinator", Immediate)
-    entry.pref_disable_polling = True
-    entry.state = ConfigEntryState.SETUP_IN_PROGRESS
-    entry.async_create_background_task = MagicMock()
-    api.getESSList.side_effect = None
-    api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
-    api.getLastPowerData.return_value = {"soc": 0, "ppv": 400}
-    await async_setup_entry(hass, entry)
-    entry.async_create_background_task.assert_called_once()
-    assert entry.runtime_data.startup_pending
-    api.getEvChargerConfigList.assert_not_awaited()
-    await entry.async_create_background_task.call_args.args[1]
-    assert not entry.runtime_data.startup_pending
-    api.getEvChargerConfigList.assert_awaited_once()
-    api.getLastPowerData.assert_awaited_once()

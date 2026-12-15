@@ -131,18 +131,10 @@
   },
   "entity": {
     "sensor": {
-      "grid_import_power": {
-        "name": "Grid import power"
-      },
-      "grid_export_power": {
-        "name": "Grid export power"
-      },
-      "battery_charging_power": {
-        "name": "Battery charging power"
-      },
-      "battery_discharging_power": {
-        "name": "Battery discharging power"
-      },
+      "grid_import_power": {"name": "Grid import power"},
+      "grid_export_power": {"name": "Grid export power"},
+      "battery_charging_power": {"name": "Battery charging power"},
+      "battery_discharging_power": {"name": "Battery discharging power"},
       "battery_operating_state": {
         "name": "Battery operating state",
         "state": {
@@ -151,9 +143,7 @@
           "idle": "Idle"
         }
       },
-      "last_successful_power_update": {
-        "name": "Last successful power update"
-      },
+      "last_successful_power_update": {"name": "Last successful power update"},
       "configured_battery_control_profile": {
         "name": "Configured battery control profile",
         "state": {
@@ -180,12 +170,8 @@
           "weekly": "Weekly"
         }
       },
-      "charge_period_count": {
-        "name": "Charge period count"
-      },
-      "discharge_period_count": {
-        "name": "Discharge period count"
-      },
+      "charge_period_count": {"name": "Charge period count"},
+      "discharge_period_count": {"name": "Discharge period count"},
       "ev_charger_status": {
         "name": "EV Charger Status",
         "state": {
@@ -247,364 +233,132 @@
           "unknown_error": "Unknown Error"
         }
       },
-      "daily_pv_generation": {
-        "name": "Daily PV generation"
-      },
-      "daily_grid_consumption": {
-        "name": "Daily grid consumption"
-      },
-      "daily_feed_in": {
-        "name": "Daily feed-in"
-      },
-      "daily_grid_charge": {
-        "name": "Daily grid charge"
-      },
-      "daily_battery_charge": {
-        "name": "Daily battery charge"
-      },
-      "daily_battery_discharge": {
-        "name": "Daily battery discharge"
-      },
-      "daily_ev_charging_energy": {
-        "name": "Daily EV charging energy"
-      },
-      "daily_energy_date": {
-        "name": "Daily energy date"
-      },
-      "currency_code": {
-        "name": "Currency code"
-      },
-      "poll_mode": {
-        "name": "Poll mode"
-      },
-      "last_poll_type": {
-        "name": "Last poll type"
-      },
-      "last_full_poll": {
-        "name": "Last full poll"
-      },
-      "poll_tick_count": {
-        "name": "Poll tick count"
-      },
-      "periodic_schedule_read": {
-        "name": "Periodic schedule read"
-      },
-      "local_ip": {
-        "name": "Local IP"
-      },
-      "connected_ssid": {
-        "name": "Connected SSID"
-      },
-      "software_version": {
-        "name": "Software version"
-      },
-      "hardware_version": {
-        "name": "Hardware version"
-      },
-      "device_serial_number": {
-        "name": "Device serial number"
-      },
-      "ev_charger_s_n": {
-        "name": "Serial number"
-      },
-      "ev_charger_model": {
-        "name": "Model"
-      },
-      "ev_charger_count": {
-        "name": "Charger count"
-      },
-      "ev_charger_status_raw": {
-        "name": "Raw status"
-      },
-      "solar_production": {
-        "name": "Solar production"
-      },
-      "solar_to_battery": {
-        "name": "Solar to battery"
-      },
-      "solar_to_grid": {
-        "name": "Solar to grid"
-      },
-      "solar_to_load": {
-        "name": "Solar to load"
-      },
-      "total_load": {
-        "name": "Total load"
-      },
-      "grid_to_load": {
-        "name": "Grid to load"
-      },
-      "grid_to_battery": {
-        "name": "Grid to battery"
-      },
-      "charge": {
-        "name": "Charge"
-      },
-      "discharge": {
-        "name": "Discharge"
-      },
-      "ev_charger": {
-        "name": "EV charger"
-      },
-      "instantaneous_generation": {
-        "name": "Generation"
-      },
-      "instantaneous_ppv1": {
-        "name": "PPV1"
-      },
-      "instantaneous_ppv2": {
-        "name": "PPV2"
-      },
-      "instantaneous_ppv3": {
-        "name": "PPV3"
-      },
-      "instantaneous_ppv4": {
-        "name": "PPV4"
-      },
-      "instantaneous_grid_i_o_l1": {
-        "name": "Grid I/O L1"
-      },
-      "instantaneous_grid_i_o_l2": {
-        "name": "Grid I/O L2"
-      },
-      "instantaneous_grid_i_o_l3": {
-        "name": "Grid I/O L3"
-      },
-      "instantaneous_battery_soc": {
-        "name": "Battery SOC"
-      },
-      "instantaneous_battery_i_o": {
-        "name": "Battery I/O"
-      },
-      "instantaneous_grid_i_o_total": {
-        "name": "Grid I/O total"
-      },
-      "instantaneous_load": {
-        "name": "Load"
-      },
-      "total_generation": {
-        "name": "Total generation"
-      },
-      "total_income": {
-        "name": "Total income"
-      },
-      "self_consumption": {
-        "name": "Self consumption"
-      },
-      "self_sufficiency": {
-        "name": "Self sufficiency"
-      },
-      "ems_status": {
-        "name": "EMS status"
-      },
-      "maximum_battery_capacity": {
-        "name": "Maximum battery capacity"
-      },
-      "installed_capacity": {
-        "name": "Installed capacity"
-      },
-      "current_capacity": {
-        "name": "Current capacity"
-      },
-      "charge_time_1": {
-        "name": "Charge time 1"
-      },
-      "charge_time_2": {
-        "name": "Charge time 2"
-      },
-      "discharge_time_1": {
-        "name": "Discharge time 1"
-      },
-      "discharge_time_2": {
-        "name": "Discharge time 2"
-      },
-      "charging_range": {
-        "name": "Charging range"
-      },
-      "battery_model": {
-        "name": "Battery model"
-      },
-      "inverter_nominal_power": {
-        "name": "Rated inverter power"
-      },
-      "pv_nominal_power": {
-        "name": "Rated PV power"
-      },
-      "pmeterdc": {
-        "name": "DC meter power"
-      },
-      "electric_vehicle_power_one": {
-        "name": "Electric vehicle power one"
-      },
-      "electric_vehicle_power_two": {
-        "name": "Electric vehicle power two"
-      },
-      "electric_vehicle_power_three": {
-        "name": "Electric vehicle power three"
-      },
-      "electric_vehicle_power_four": {
-        "name": "Electric vehicle power four"
-      },
-      "pev": {
-        "name": "EV charging power"
-      },
-      "preall1": {
-        "name": "Active power L1"
-      },
-      "preall2": {
-        "name": "Active power L2"
-      },
-      "preall3": {
-        "name": "Active power L3"
-      },
-      "co2_reduction": {
-        "name": "CO₂ reduction"
-      },
-      "trees_planted": {
-        "name": "Trees planted"
-      },
-      "today_s_generation": {
-        "name": "Today's generation"
-      },
-      "today_s_income": {
-        "name": "Today's income"
-      },
-      "state_of_charge": {
-        "name": "State of charge"
-      },
-      "carbon_reduction": {
-        "name": "Carbon reduction"
-      }
+      "daily_pv_generation": {"name": "Daily PV generation"},
+      "daily_grid_consumption": {"name": "Daily grid consumption"},
+      "daily_feed_in": {"name": "Daily feed-in"},
+      "daily_grid_charge": {"name": "Daily grid charge"},
+      "daily_battery_charge": {"name": "Daily battery charge"},
+      "daily_battery_discharge": {"name": "Daily battery discharge"},
+      "daily_ev_charging_energy": {"name": "Daily EV charging energy"},
+      "daily_energy_date": {"name": "Daily energy date"},
+      "currency_code": {"name": "Currency code"},
+      "poll_mode": {"name": "Poll mode"},
+      "last_poll_type": {"name": "Last poll type"},
+      "last_full_poll": {"name": "Last full poll"},
+      "poll_tick_count": {"name": "Poll tick count"},
+      "periodic_schedule_read": {"name": "Periodic schedule read"},
+      "local_ip": {"name": "Local IP"},
+      "connected_ssid": {"name": "Connected SSID"},
+      "software_version": {"name": "Software version"},
+      "hardware_version": {"name": "Hardware version"},
+      "device_serial_number": {"name": "Device serial number"},
+      "ev_charger_s_n": {"name": "Serial number"},
+      "ev_charger_model": {"name": "Model"},
+      "ev_charger_count": {"name": "Charger count"},
+      "ev_charger_status_raw": {"name": "Raw status"},
+      "solar_production": {"name": "Solar production"},
+      "solar_to_battery": {"name": "Solar to battery"},
+      "solar_to_grid": {"name": "Solar to grid"},
+      "solar_to_load": {"name": "Solar to load"},
+      "total_load": {"name": "Total load"},
+      "grid_to_load": {"name": "Grid to load"},
+      "grid_to_battery": {"name": "Grid to battery"},
+      "charge": {"name": "Charge"},
+      "discharge": {"name": "Discharge"},
+      "ev_charger": {"name": "EV charger"},
+      "instantaneous_generation": {"name": "Generation"},
+      "instantaneous_ppv1": {"name": "PPV1"},
+      "instantaneous_ppv2": {"name": "PPV2"},
+      "instantaneous_ppv3": {"name": "PPV3"},
+      "instantaneous_ppv4": {"name": "PPV4"},
+      "instantaneous_grid_i_o_l1": {"name": "Grid I/O L1"},
+      "instantaneous_grid_i_o_l2": {"name": "Grid I/O L2"},
+      "instantaneous_grid_i_o_l3": {"name": "Grid I/O L3"},
+      "instantaneous_battery_soc": {"name": "Battery SOC"},
+      "instantaneous_battery_i_o": {"name": "Battery I/O"},
+      "instantaneous_grid_i_o_total": {"name": "Grid I/O total"},
+      "instantaneous_load": {"name": "Load"},
+      "total_generation": {"name": "Total generation"},
+      "total_income": {"name": "Total income"},
+      "self_consumption": {"name": "Self consumption"},
+      "self_sufficiency": {"name": "Self sufficiency"},
+      "ems_status": {"name": "EMS status"},
+      "maximum_battery_capacity": {"name": "Maximum battery capacity"},
+      "installed_capacity": {"name": "Installed capacity"},
+      "current_capacity": {"name": "Current capacity"},
+      "charge_time_1": {"name": "Charge time 1"},
+      "charge_time_2": {"name": "Charge time 2"},
+      "discharge_time_1": {"name": "Discharge time 1"},
+      "discharge_time_2": {"name": "Discharge time 2"},
+      "charging_range": {"name": "Charging range"},
+      "battery_model": {"name": "Battery model"},
+      "inverter_nominal_power": {"name": "Rated inverter power"},
+      "pv_nominal_power": {"name": "Rated PV power"},
+      "pmeterdc": {"name": "DC meter power"},
+      "electric_vehicle_power_one": {"name": "Electric vehicle power one"},
+      "electric_vehicle_power_two": {"name": "Electric vehicle power two"},
+      "electric_vehicle_power_three": {"name": "Electric vehicle power three"},
+      "electric_vehicle_power_four": {"name": "Electric vehicle power four"},
+      "pev": {"name": "EV charging power"},
+      "preall1": {"name": "Active power L1"},
+      "preall2": {"name": "Active power L2"},
+      "preall3": {"name": "Active power L3"},
+      "co2_reduction": {"name": "CO₂ reduction"},
+      "trees_planted": {"name": "Trees planted"},
+      "today_s_generation": {"name": "Today's generation"},
+      "today_s_income": {"name": "Today's income"},
+      "state_of_charge": {"name": "State of charge"},
+      "carbon_reduction": {"name": "Carbon reduction"}
     },
     "button": {
-      "15_minute_discharge": {
-        "name": "Discharge for 15 minutes"
-      },
-      "30_minute_discharge": {
-        "name": "Discharge for 30 minutes"
-      },
-      "60_minute_discharge": {
-        "name": "Discharge for 60 minutes"
-      },
-      "15_minute_charge": {
-        "name": "Charge for 15 minutes"
-      },
-      "30_minute_charge": {
-        "name": "Charge for 30 minutes"
-      },
-      "60_minute_charge": {
-        "name": "Charge for 60 minutes"
-      },
-      "apply_charge_discharge_schedule": {
-        "name": "Apply charge/discharge schedule"
-      },
-      "discard_schedule_changes": {
-        "name": "Discard schedule changes"
-      },
-      "reset_charge_discharge": {
-        "name": "Reset charge/discharge"
-      },
-      "stop_charging": {
-        "name": "Stop charging"
-      },
-      "start_charging": {
-        "name": "Start charging"
-      }
+      "15_minute_discharge": {"name": "Discharge for 15 minutes"},
+      "30_minute_discharge": {"name": "Discharge for 30 minutes"},
+      "60_minute_discharge": {"name": "Discharge for 60 minutes"},
+      "15_minute_charge": {"name": "Charge for 15 minutes"},
+      "30_minute_charge": {"name": "Charge for 30 minutes"},
+      "60_minute_charge": {"name": "Charge for 60 minutes"},
+      "apply_charge_discharge_schedule": {"name": "Apply charge/discharge schedule"},
+      "discard_schedule_changes": {"name": "Discard schedule changes"},
+      "reset_charge_discharge": {"name": "Reset charge/discharge"},
+      "stop_charging": {"name": "Stop charging"},
+      "start_charging": {"name": "Start charging"}
     },
     "number": {
-      "charge_cut_off_soc": {
-        "name": "Charge cut-off SOC"
-      },
-      "discharge_to_soc": {
-        "name": "Discharge to SOC"
-      },
-      "charge_power_1": {
-        "name": "Charge power 1"
-      },
-      "charge_power_2": {
-        "name": "Charge power 2"
-      },
-      "discharge_power_1": {
-        "name": "Discharge power 1"
-      },
-      "discharge_power_2": {
-        "name": "Discharge power 2"
-      },
-      "ev_charger_current_setting": {
-        "name": "Charging current"
-      },
-      "battery_backup_reserve": {
-        "name": "Battery backup reserve"
-      }
+      "charge_cut_off_soc": {"name": "Charge cut-off SOC"},
+      "discharge_to_soc": {"name": "Discharge to SOC"},
+      "charge_power_1": {"name": "Charge power 1"},
+      "charge_power_2": {"name": "Charge power 2"},
+      "discharge_power_1": {"name": "Discharge power 1"},
+      "discharge_power_2": {"name": "Discharge power 2"},
+      "ev_charger_current_setting": {"name": "Charging current"},
+      "battery_backup_reserve": {"name": "Battery backup reserve"}
     },
     "time": {
-      "charge_start_time_1": {
-        "name": "Charge start time 1"
-      },
-      "charge_end_time_1": {
-        "name": "Charge end time 1"
-      },
-      "charge_start_time_2": {
-        "name": "Charge start time 2"
-      },
-      "charge_end_time_2": {
-        "name": "Charge end time 2"
-      },
-      "discharge_start_time_1": {
-        "name": "Discharge start time 1"
-      },
-      "discharge_end_time_1": {
-        "name": "Discharge end time 1"
-      },
-      "discharge_start_time_2": {
-        "name": "Discharge start time 2"
-      },
-      "discharge_end_time_2": {
-        "name": "Discharge end time 2"
-      }
+      "charge_start_time_1": {"name": "Charge start time 1"},
+      "charge_end_time_1": {"name": "Charge end time 1"},
+      "charge_start_time_2": {"name": "Charge start time 2"},
+      "charge_end_time_2": {"name": "Charge end time 2"},
+      "discharge_start_time_1": {"name": "Discharge start time 1"},
+      "discharge_end_time_1": {"name": "Discharge end time 1"},
+      "discharge_start_time_2": {"name": "Discharge start time 2"},
+      "discharge_end_time_2": {"name": "Discharge end time 2"}
     },
     "binary_sensor": {
-      "battery_charging": {
-        "name": "Battery charging"
-      },
-      "battery_discharging": {
-        "name": "Battery discharging"
-      },
-      "inverter_cloud_connectivity": {
-        "name": "Inverter cloud connectivity"
-      },
-      "telemetry_stale": {
-        "name": "Telemetry stale"
-      },
-      "pending_schedule_changes": {
-        "name": "Pending schedule changes"
-      },
-      "ev_connected": {
-        "name": "EV connected"
-      },
-      "ev_charging": {
-        "name": "EV charging"
-      },
-      "ev_charger_fault": {
-        "name": "EV charger fault"
-      },
-      "recorded_schedule_flags_enabled": {
-        "name": "Recorded schedule flags enabled"
-      },
-      "can_start_charging": {
-        "name": "Can start charging"
-      },
-      "can_stop_charging": {
-        "name": "Can stop charging"
-      }
+      "battery_charging": {"name": "Battery charging"},
+      "battery_discharging": {"name": "Battery discharging"},
+      "inverter_cloud_connectivity": {"name": "Inverter cloud connectivity"},
+      "telemetry_stale": {"name": "Telemetry stale"},
+      "pending_schedule_changes": {"name": "Pending schedule changes"},
+      "ev_connected": {"name": "EV connected"},
+      "ev_charging": {"name": "EV charging"},
+      "ev_charger_fault": {"name": "EV charger fault"},
+      "recorded_schedule_flags_enabled": {"name": "Recorded schedule flags enabled"},
+      "can_start_charging": {"name": "Can start charging"},
+      "can_stop_charging": {"name": "Can stop charging"}
     },
     "switch": {
-      "scheduled_charging": {
-        "name": "Scheduled charging"
-      },
-      "scheduled_discharging": {
-        "name": "Scheduled discharging"
-      }
+      "scheduled_charging": {"name": "Scheduled charging"},
+      "scheduled_discharging": {"name": "Scheduled discharging"}
     }
   }
 }

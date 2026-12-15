@@ -200,55 +200,6 @@ def _migrate_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
         ent_reg.async_update_entity(entity_entry.entity_id, new_entity_id=desired_id)
 
 
-def _cleanup_stale_ev_entities(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    coordinator: AlphaESSDataUpdateCoordinator,
-) -> None:
-    """Remove stale EV entities that are no longer supported for each inverter.
-
-    This is a one-time migration helper to remove old EV entities from the
-    registry when the latest coordinator data indicates they should not exist.
-    """
-    ent_reg = er.async_get(hass)
-    entities = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
-    prefix = f"{entry.entry_id}_"
-
-    connector_name_to_key = {
-        AlphaESSNames.ElectricVehiclePowerOne.value: AlphaESSNames.ElectricVehiclePowerOne,
-        AlphaESSNames.ElectricVehiclePowerTwo.value: AlphaESSNames.ElectricVehiclePowerTwo,
-        AlphaESSNames.ElectricVehiclePowerThree.value: AlphaESSNames.ElectricVehiclePowerThree,
-        AlphaESSNames.ElectricVehiclePowerFour.value: AlphaESSNames.ElectricVehiclePowerFour,
-    }
-
-    for entity_entry in entities:
-        uid = entity_entry.unique_id
-        if not uid or not uid.startswith(prefix) or " - " not in uid:
-            continue
-
-        remainder = uid[len(prefix):]
-        serial, entity_name = remainder.split(" - ", 1)
-        serial_data = coordinator.data.get(serial)
-        if not serial_data:
-            continue
-
-        ev_present = serial_data.get(AlphaESSNames.evchargersn) is not None
-        has_power = serial_data.get(AlphaESSNames.pev) is not None or any(
-            serial_data.get(key) is not None for key in connector_name_to_key.values()
-        )
-
-        should_remove = False
-        if entity_name == AlphaESSNames.pev.value:
-            should_remove = (not ev_present) or (not has_power)
-        elif entity_name in connector_name_to_key:
-            connector_key = connector_name_to_key[entity_name]
-            should_remove = (not ev_present) or (serial_data.get(connector_key) is None)
-
-        if should_remove:
-            _LOGGER.info("Removing stale EV entity %s", entity_entry.entity_id)
-            ent_reg.async_remove(entity_entry.entity_id)
-
-
 def _migrate_devices_to_subentries(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Move legacy devices and their entities without recreating registry entries."""
     subentries_by_serial: dict[str, set[str]] = {}
@@ -463,15 +414,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
 
     entry.runtime_data = _coordinator
     async_prepare_resets(hass, entry)
-
-    # One-time cleanup: remove stale EV entities no longer supported by data.
-    # Only run when cloud data is available; in local-fallback mode EV keys are
-    # intentionally absent and we must not remove valid entities.
-    cloud_available = getattr(_coordinator, "cloud_available", True)
-    if cloud_available and not _coordinator.startup_pending and not entry.options.get("_ev_entity_cleanup_done", False):
-        _cleanup_stale_ev_entities(hass, entry, _coordinator)
-        new_options = {**entry.options, "_ev_entity_cleanup_done": True}
-        hass.config_entries.async_update_entry(entry, options=new_options)
 
     # Attach legacy devices to their subentries while retaining device IDs,
     # entity registry entries, user names, areas and disabled preferences.

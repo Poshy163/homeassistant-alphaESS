@@ -44,6 +44,7 @@ from .const import (
     CONF_SERIAL_NUMBER,
     CONF_TIME_ZONE,
     CONF_USE_HA_ENTITY_IDS,
+    CONTROL_PROFILES,
     DEFAULT_FAST_SCAN_INTERVAL_SECONDS,
     DEFAULT_SCAN_INTERVAL_SECONDS,
     DOMAIN,
@@ -52,10 +53,6 @@ from .const import (
     MIN_FAST_SCAN_INTERVAL_SECONDS,
     MIN_SCAN_INTERVAL_SECONDS,
     PROFILE_AUTOMATIC,
-    PROFILE_LEGACY_SCHEDULE_ON_NULL,
-    PROFILE_PRICE_BASED,
-    PROFILE_SELF_CONSUMPTION_PLUS,
-    PROFILE_SELF_CONSUMPTION_RESERVE,
     SUBENTRY_TYPE_INVERTER,
 )
 
@@ -518,13 +515,7 @@ class AlphaESSInverterSubentryFlowHandler(ConfigSubentryFlow):
             vol.Optional(
                 CONF_CONTROL_PROFILE, default=subentry.data.get(CONF_CONTROL_PROFILE, PROFILE_AUTOMATIC)
             ): SelectSelector(SelectSelectorConfig(
-                options=[
-                    PROFILE_AUTOMATIC,
-                    PROFILE_PRICE_BASED,
-                    PROFILE_SELF_CONSUMPTION_PLUS,
-                    PROFILE_SELF_CONSUMPTION_RESERVE,
-                    PROFILE_LEGACY_SCHEDULE_ON_NULL,
-                ],
+                options=CONTROL_PROFILES,
                 translation_key="control_profile",
             )),
             vol.Optional("confirm_unbind", default=False): bool,

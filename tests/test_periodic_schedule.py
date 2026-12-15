@@ -954,7 +954,7 @@ class TestWriteOnlyEnableFlags:
         coordinator._periodic_enable_intent[SERIAL] = {"ctrDisCycle": 1}
         coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
 
-        assert coordinator._recorded_enable_flags(SERIAL) is None
+        assert coordinator.recorded_schedule_flags_enabled(SERIAL) is None
 
         coordinator.stage_schedule_change(SERIAL, charge={"timeChaf1": "02:00"})
         coordinator.stage_schedule_change(SERIAL, charge={"gridCharge": 1})

@@ -12,8 +12,8 @@ from custom_components.alphaess import coordinator as module
 from custom_components.alphaess.const import STARTUP_READ_GAP_SECONDS, STARTUP_READ_INTERVAL_SECONDS
 from custom_components.alphaess.enums import AlphaESSNames as N
 
-from .test_coordinator_polling import SERIAL, SERIAL2, _api_error
-from .test_staged_polling import _entry
+from .test_coordinator_polling import SERIAL, SERIAL2, _api_error, _configure_success_api, _periodic_schedule
+from .test_staged_polling import CLOUD, STALE, _entry
 
 
 class _Clock:
@@ -52,7 +52,9 @@ def _with_clock(coordinator, monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(module, "time_mod", clock)
     # Patch only the integration's sleep so asyncio still schedules real tasks.
-    monkeypatch.setattr(module, "asyncio", SimpleNamespace(sleep=clock.sleep, CancelledError=asyncio.CancelledError))
+    local_asyncio = SimpleNamespace(**vars(asyncio))
+    local_asyncio.sleep = clock.sleep
+    monkeypatch.setattr(module, "asyncio", local_asyncio)
     return coordinator, clock
 
 
@@ -121,6 +123,24 @@ async def test_startup_requires_timed_setup_discovery(make_coordinator, monkeypa
     assert coordinator.api_diagnostics()["startup_power_timing"] is None
 
 
+@pytest.mark.parametrize("timed", [False, True])
+async def test_two_inverters_shorten_only_the_initial_power_gap(make_coordinator, monkeypatch, mock_api, timed):
+    _configure_success_api(mock_api)
+    mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
+    units = [{"sysSn": sn, "minv": "SMILE5-INV"} for sn in (SERIAL, SERIAL2)]
+    coordinator = make_coordinator(entry=_entry(), ip_map={SERIAL: "192.0.2.1"})
+    coordinator, clock = _with_clock(coordinator, monkeypatch)
+    coordinator.enable_staged_startup()
+    timing = {"started_at": -0.4, "completed_at": 0.0} if timed else {}
+    coordinator.set_prefetched_ess_list(units, **timing)
+    await coordinator.async_config_entry_first_refresh()
+    await coordinator.async_complete_startup()
+    # All mock replies are instantaneous. Each unit has five cloud reads.
+    assert clock.waits == [STARTUP_READ_GAP_SECONDS if timed else 1] + [1] * 9
+    assert not coordinator.startup_pending
+    assert all(unit[CLOUD] and not unit[STALE] for unit in coordinator.data.values())
+
+
 @pytest.mark.parametrize("control", [False, True])
 async def test_intervening_request_cannot_use_or_preserve_startup_credit(
     make_coordinator, monkeypatch, mock_api, control,
@@ -151,15 +171,24 @@ async def test_6053_during_expedited_power_keeps_the_retry_and_totals_on_slow_pa
     make_coordinator, monkeypatch, mock_api,
 ):
     coordinator, clock = _staged(make_coordinator, monkeypatch)
+    _configure_success_api(mock_api, with_ev=True)
     mock_api.getLastPowerData.side_effect = clock.replies(0.25, _api_error(6053), {"soc": 50})
     mock_api.getOneDateEnergyBySn.side_effect = clock.replies(0.25, {"epv": 2})
     mock_api.getSumDataForCustomer.side_effect = clock.replies(0.25, {"eload": 3})
     await coordinator.async_config_entry_first_refresh()
     assert not coordinator.api_diagnostics()["fast_api_lane"]
     assert coordinator.data[SERIAL][N.BatterySOC] == 50
+    mock_api.getEvChargerConfigList.assert_not_awaited()
     await coordinator.async_refresh()
     assert clock.starts == pytest.approx([STARTUP_READ_INTERVAL_SECONDS + 10.25 * i for i in range(4)])
     assert mock_api.getLastPowerData.await_count == 2
+    await coordinator.async_complete_startup()
+    assert not coordinator.api_diagnostics()["fast_api_lane"]
+    assert coordinator.data[SERIAL][N.evchargerstatus] == 2
+    assert coordinator.data[SERIAL][N.evcurrentsetting] == 16
+    mock_api.getEvChargerConfigList.assert_awaited_once_with(SERIAL)
+    mock_api.getEvChargerStatusBySn.assert_awaited_once_with(SERIAL, "EV123")
+    mock_api.getEvChargerCurrentsBySn.assert_awaited_once_with(SERIAL)
 
 
 async def test_staged_history_only_model_keeps_normal_read_intervals(make_coordinator, monkeypatch, mock_api):
@@ -169,8 +198,18 @@ async def test_staged_history_only_model_keeps_normal_read_intervals(make_coordi
     mock_api.getSumDataForCustomer.side_effect = clock.replies(0.25, {"eload": 3})
     await coordinator.async_config_entry_first_refresh()
     assert clock.starts == [1, 2, 3]
-    assert coordinator.data[SERIAL][N.StateOfCharge] == 55
+    first = coordinator.data[SERIAL]
+    assert first[N.StateOfCharge] == 55 and first[CLOUD] and not first[STALE]
+    assert first[N.SolarProduction] == 2 and first[N.CurrencyCode] == "USD"
+    assert coordinator.startup_pending and not coordinator.defers_currency(SERIAL)
+    assert not coordinator.can_stage_schedule(SERIAL)
+    mock_api.getTimeChargeBySn.assert_not_awaited()
     assert coordinator.api_diagnostics()["startup_power_timing"] is None
+    await coordinator.async_complete_startup()
+    assert not coordinator.startup_pending
+    mock_api.getOneDayPowerBySn.assert_awaited_once()
+    mock_api.getOneDateEnergyBySn.assert_awaited_once()
+    mock_api.getSumDataForCustomer.assert_awaited_once_with(SERIAL)
     mock_api.getLastPowerData.assert_not_awaited()
 
 
@@ -196,9 +235,14 @@ async def test_distinct_reads_credit_network_and_idle_time(paced, mock_api, late
     assert diagnostics["read_wait_saved_seconds"] == pytest.approx(max(0, 1 - gap))
 
 
-async def test_network_time_excludes_the_previous_request_wait(paced, mock_api):
+@pytest.mark.parametrize(
+    ("throttle", "starts", "waits"),
+    [(10, [100, 101, 102], [0.75, 0.75]), (0, [100, 100.25, 100.5], [])],
+)
+async def test_network_time_excludes_the_previous_request_wait(paced, mock_api, throttle, starts, waits):
     """Each start timestamp must be taken after its own pacing delay."""
     coordinator, clock = paced
+    coordinator.throttle_multiplier = throttle
     clock.now = 100.0
     mock_api.getESSList.side_effect = clock.replies(0.25, [{"sysSn": SERIAL}])
     mock_api.getLastPowerData.side_effect = clock.replies(0.25, {"soc": 50})
@@ -206,8 +250,8 @@ async def test_network_time_excludes_the_previous_request_wait(paced, mock_api):
     await coordinator._read(mock_api.getESSList)
     await coordinator._read(mock_api.getLastPowerData, SERIAL)
     await coordinator._read(mock_api.getSumDataForCustomer, SERIAL)
-    assert clock.starts == [100, 101, 102]
-    assert clock.waits == [0.75, 0.75]
+    assert clock.starts == starts
+    assert clock.waits == waits
 
 
 @pytest.mark.parametrize(
@@ -301,17 +345,6 @@ async def test_6053_waits_from_rejection_and_again_from_retry_completion(paced, 
     assert clock.waits == [0.75, 10, 10]
     assert mock_api.getSumDataForCustomer.await_count == 2
     mock_api.getESSList.assert_awaited_once()
-
-
-async def test_zero_throttle_does_not_introduce_a_minimum_sleep(paced, mock_api):
-    coordinator, clock = paced
-    coordinator.throttle_multiplier = 0
-    mock_api.getLastPowerData.side_effect = clock.replies(0.25, {"soc": 50})
-    mock_api.getSumDataForCustomer.side_effect = clock.replies(0.25, {"eload": 3})
-    await coordinator._read(mock_api.getLastPowerData, SERIAL)
-    await coordinator._read(mock_api.getSumDataForCustomer, SERIAL)
-    assert clock.starts == [0, 0.25]
-    assert clock.waits == []
 
 
 def _too_many_requests(value):

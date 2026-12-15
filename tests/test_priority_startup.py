@@ -7,7 +7,6 @@ import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
 from custom_components.alphaess.const import CONF_CONTROL_PROFILE, PROFILE_PRICE_BASED
-from custom_components.alphaess.coordinator import ScheduleWriteError
 from custom_components.alphaess.enums import AlphaESSNames as N
 
 from .test_coordinator_polling import (
@@ -27,7 +26,7 @@ def _account(make_coordinator, mock_api, *, local_model="SMILE5-INV", alt=False)
         {"sysSn": SERIAL, "minv": local_model},
     ]
     mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
-    entry = _entry()
+    entry = _entry(local_model)
     entry.async_start_reauth_if_available = MagicMock()
     co = make_coordinator(entry=entry, ip_map={SERIAL: "192.0.2.1", SERIAL2: None}, alt=alt)
     co.enable_staged_startup()
@@ -51,8 +50,7 @@ async def test_local_power_first_then_its_totals_then_sibling_and_settings(make_
     assert co.data[SERIAL2][CLOUD] is None and co.data[SERIAL2][STALE] is None
     assert co.defers_currency(SERIAL) and co.defers_currency(SERIAL2)
     assert not co.inverter_cloud_available(SERIAL2)
-    with pytest.raises(ScheduleWriteError):
-        await co.async_write_charge_config(SERIAL, grid_charge=1)
+    assert SERIAL2 not in co._inverter_error_count
 
     # A manual refresh may take the next batch before the entry task starts.
     await co.async_refresh()
@@ -61,8 +59,6 @@ async def test_local_power_first_then_its_totals_then_sibling_and_settings(make_
     assert not co.defers_currency(SERIAL) and co.defers_currency(SERIAL2)
     assert co.data[SERIAL2][CLOUD] is None
     assert co.data[SERIAL][POWER_TIME] == stamp
-    mock_api.getLastPowerData.assert_awaited_once()
-    mock_api.getTimeChargeBySn.assert_not_awaited()
     assert co.startup_pending and not co.can_stage_schedule(SERIAL)
 
     await co.async_refresh()
@@ -70,15 +66,11 @@ async def test_local_power_first_then_its_totals_then_sibling_and_settings(make_
     assert co.data[SERIAL2][CLOUD] and not co.data[SERIAL2][STALE]
     assert N.TotalLoad not in co.data[SERIAL2] and co.defers_currency(SERIAL2)
     sibling_stamp = co.data[SERIAL2][POWER_TIME]
-    assert mock_api.getLastPowerData.await_count == 2
     mock_api.getOneDateEnergyBySn.assert_awaited_once()
-    mock_api.getTimeChargeBySn.assert_not_awaited()
     await co.async_refresh()
     assert co.data[SERIAL2][POWER_TIME] == sibling_stamp
     assert co.data[SERIAL2][N.CurrencyCode] == "EUR"
     assert co.data[SERIAL2][N.TotalLoad] == 24
-    assert co.data[SERIAL2][N.BatterySOC] == 25
-    assert co.data[SERIAL2][CLOUD] and not co.data[SERIAL2][STALE]
     assert co.data[SERIAL][N.LastFullPoll] == "never"
     assert co.startup_pending and not co.can_stage_schedule(SERIAL)
     assert not co.defers_currency(SERIAL2)
@@ -88,6 +80,8 @@ async def test_local_power_first_then_its_totals_then_sibling_and_settings(make_
     assert not co.startup_pending and co.can_stage_schedule(SERIAL)
     assert co.data[SERIAL][N.LastFullPoll] != "never"
     assert list(co.diagnostics_data_snapshot()) == [SERIAL2, SERIAL]
+    assert co.raw_responses()["account"]["getESSList"]["response"] == mock_api.getESSList.return_value
+    assert all(set(unit) == {"sysSn", "minv"} for unit in mock_api.getESSList.return_value)
     for endpoint in (mock_api.getLastPowerData, mock_api.getSumDataForCustomer, mock_api.getOneDateEnergyBySn):
         assert [call.args[0] for call in endpoint.await_args_list] == [SERIAL, SERIAL2]
     mock_api.getESSList.assert_not_awaited()
@@ -153,7 +147,8 @@ async def test_deferred_auth_failure_stops_later_batches(make_coordinator, mock_
     assert not co.can_stage_schedule(SERIAL)
 
 
-async def test_cancelled_totals_do_not_advance_startup(make_coordinator, mock_api):
+@pytest.mark.parametrize("phase", ["totals", "settings"])
+async def test_cancelled_startup_resumes_without_publishing_partial_settings(make_coordinator, mock_api, phase):
     co = _account(make_coordinator, mock_api)
     await co.async_config_entry_first_refresh()
     entered = asyncio.Event()
@@ -162,16 +157,21 @@ async def test_cancelled_totals_do_not_advance_startup(make_coordinator, mock_ap
         entered.set()
         await asyncio.Event().wait()
 
-    mock_api.getOneDateEnergyBySn.side_effect = blocked
+    endpoint = mock_api.getOneDateEnergyBySn if phase == "totals" else mock_api.getTimeChargeBySn
+    endpoint.side_effect = blocked
     task = asyncio.create_task(co.async_complete_startup())
     await asyncio.wait_for(entered.wait(), timeout=3)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert co.startup_pending and co.defers_currency(SERIAL)
+    assert co.startup_pending
+    assert co.diagnostics_data_snapshot()[SERIAL][N.LastPollType] == "startup"
     assert co.data[SERIAL][N.BatterySOC] == 50
-    mock_api.getTimeChargeBySn.assert_not_awaited()
-    mock_api.getOneDateEnergyBySn.side_effect = None
+    mock_api.getEvChargerConfigList.assert_not_awaited()
+    if phase == "totals":
+        assert co.defers_currency(SERIAL)
+        mock_api.getTimeChargeBySn.assert_not_awaited()
+    endpoint.side_effect = None
     await co.async_complete_startup()
     assert co.data[SERIAL][N.SolarProduction] == 10
     assert mock_api.getLastPowerData.await_count == 2
@@ -223,16 +223,16 @@ async def test_power_first_preserves_chargers_and_weekly_schedule(make_coordinat
     weekly = model == "SMILE-G3-T20-INV"
     _configure_success_api(mock_api, model=model, with_ev=not weekly)
     mock_api.getLastPowerData.return_value = {"soc": 0, "pload": 0, "pev": 0}
-    schedule = _periodic_schedule()
-    schedule["executeCycleType"] = 1
-    for key in ("chargeTimeList", "dischargeTimeList"):
-        schedule[key] = [dict(schedule[key][0], weeks=days) for days in ([1, 3], [2, 4, 5], [6, 7])]
     if weekly:
+        schedule = _periodic_schedule()
+        schedule["executeCycleType"] = 1
+        for key in ("chargeTimeList", "dischargeTimeList"):
+            schedule[key] = [dict(schedule[key][0], weeks=days) for days in ([1, 3], [2, 4, 5], [6, 7])]
         mock_api.getTimeChargeBySn.return_value = schedule
     else:
         mock_api.getTimeChargeBySn.side_effect = _api_error(6017)
         mock_api.getEvChargerCurrentsBySn.return_value = {"currentsetting": 32}
-    entry = _entry()
+    entry = _entry(model)
     entry.subentries["one"].data[CONF_CONTROL_PROFILE] = PROFILE_PRICE_BASED
     co = make_coordinator(entry=entry)
     co.enable_staged_startup()

@@ -26,9 +26,7 @@ from .test_periodic_schedule import SERIAL, _api_error, _daily_schedule, _legacy
 
 SECOND_SERIAL = "ALP654321"
 PRICE_BASED_SERIAL = "ALP223344"
-EMPTY_PERIODIC = dict.fromkeys(
-    ("executeCycleType", "gridChargeCycle", "ctrDisCycle", "chargeTimeList", "dischargeTimeList")
-)
+EMPTY_PERIODIC = dict.fromkeys(_daily_schedule())
 
 
 @pytest.fixture
@@ -198,18 +196,10 @@ async def test_incomplete_legacy_poll_disables_controls_after_a_good_read(system
     assert _time_control(system, SERIAL).available
 
 
-async def test_partial_legacy_read_during_write_blocks_even_the_complete_side(system, mock_api):
+@pytest.mark.parametrize("reply", [{"batUseCap": 10}, OSError("timed out")])
+async def test_incomplete_discharge_reread_blocks_charge_and_invalidates_controls(system, mock_api, reply):
     await system._async_update_data()
-    mock_api.getDisChargeConfigInfo.return_value = {"batUseCap": 10}
-
-    with pytest.raises(ScheduleWriteError):
-        await system.async_write_charge_config(SERIAL, bat_high_cap=80)
-    _assert_no_schedule_posts(mock_api)
-
-
-async def test_lost_legacy_read_during_write_invalidates_controls(system, mock_api):
-    await system._async_update_data()
-    mock_api.getDisChargeConfigInfo.side_effect = OSError("timed out")
+    mock_api.getDisChargeConfigInfo.side_effect = [reply]
 
     with pytest.raises(ScheduleWriteError):
         await system.async_write_charge_config(SERIAL, bat_high_cap=80)
@@ -217,19 +207,12 @@ async def test_lost_legacy_read_during_write_invalidates_controls(system, mock_a
     _assert_no_schedule_posts(mock_api)
 
 
-@pytest.mark.parametrize("partial", [None, {}, {"executeCycleType": None}, {**EMPTY_PERIODIC, "ctrDisCycle": 0}])
-async def test_opt_in_never_treats_partial_periodic_reads_as_all_null(system, mock_api, partial):
+@pytest.mark.parametrize("reply", [
+    None, {}, {"executeCycleType": None}, {**EMPTY_PERIODIC, "ctrDisCycle": 0}, OSError("timed out"),
+])
+async def test_only_an_all_null_periodic_reread_allows_legacy_write(system, mock_api, reply):
     await system._async_update_data()
-    mock_api.getTimeChargeBySn.return_value = partial
-
-    with pytest.raises(ScheduleWriteError):
-        await system.async_write_charge_config(SERIAL, bat_high_cap=80)
-    _assert_no_schedule_posts(mock_api)
-
-
-async def test_lost_periodic_reread_cannot_authorize_legacy_post(system, mock_api):
-    await system._async_update_data()
-    mock_api.getTimeChargeBySn.side_effect = OSError("timed out")
+    mock_api.getTimeChargeBySn.side_effect = [reply]
 
     with pytest.raises(ScheduleWriteError):
         await system.async_write_charge_config(SERIAL, bat_high_cap=80)

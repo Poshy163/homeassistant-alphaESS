@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
@@ -20,7 +21,7 @@ from custom_components.alphaess.const import (
     SUBENTRY_TYPE_INVERTER,
 )
 from custom_components.alphaess.enums import AlphaESSNames as N
-from custom_components.alphaess.telemetry import TelemetryBinarySensor
+from custom_components.alphaess.telemetry import TelemetryBinarySensor, TelemetrySensor
 
 from .conftest import CHARGER_INFO, FakeAddEntities, FakeEntry
 from .test_button_number import SERIAL, _seed_periodic_schedule
@@ -75,6 +76,10 @@ async def test_native_naming_keeps_registry_identity_and_uses_translations(
         )
         assert entity.name == translations[entity.translation_key]["name"]
         assert entity.suggested_object_id == entity.name
+        if isinstance(entity, (TelemetrySensor, TelemetryBinarySensor)):
+            assert entity.name.casefold() == entity.entity_description.name.casefold()
+        if entity.device_class == SensorDeviceClass.ENUM:
+            assert set(translations[entity.translation_key]["state"]) == set(entity.options)
 
 
 @pytest.mark.parametrize("registered", [False, True])

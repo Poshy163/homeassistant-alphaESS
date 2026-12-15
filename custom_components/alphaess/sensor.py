@@ -1,6 +1,5 @@
 """Alpha ESS Sensor definitions."""
 import logging
-from functools import partial
 
 from homeassistant.components.sensor import ENTITY_ID_FORMAT, SensorDeviceClass, SensorEntity
 from homeassistant.const import CURRENCY_DOLLAR
@@ -102,41 +101,8 @@ AU_MIGRATION_NULLABLE_KEYS = {
 }
 
 
-def _currency(hass, data):
-    """Resolve the site's currency, falling back only after its summary was attempted."""
-    return normalize_currency_unit(
-        data.get(AlphaESSNames.CurrencyCode) or data.get("Currency"), hass.config.currency,
-    )
-
-
-def _descriptions(model):
-    """Choose the same descriptions for initial and deferred registration."""
-    return LIMITED_SENSOR_DESCRIPTIONS if model in LIMITED_INVERTER_SENSOR_LIST else FULL_SENSOR_DESCRIPTIONS
-
-
-def _add_income_sensors(hass, entry, async_add_entities, ready: set[str]) -> None:
-    """Add only the monetary sensors for each newly resolved site."""
-    coordinator = entry.runtime_data
-    for subentry in entry.subentries.values():
-        serial = subentry.data.get(CONF_SERIAL_NUMBER)
-        if subentry.subentry_type != SUBENTRY_TYPE_INVERTER or serial not in ready:
-            continue
-        data = coordinator.data[serial]
-        currency = _currency(hass, data)
-        device_info = build_inverter_device_info(serial, data)
-        async_add_entities(
-            [
-                AlphaESSSensor(coordinator, entry, serial, description, currency, device_info=device_info)
-                for description in _descriptions(data.get("Model"))
-                if description.device_class == SensorDeviceClass.MONETARY
-            ],
-            config_subentry_id=subentry.subentry_id,
-        )
-
-
-@partial(discovery_platform, on_currency_ready=_add_income_sensors)
-def async_setup_entry(hass, entry, async_add_entities) -> None:
-    """Set up sensor entities for each subentry."""
+def _add_sensors(hass, entry, async_add_entities, income_only: set[str] | None = None) -> None:
+    """Discover all sensors, or just deferred income sensors for newly resolved sites."""
 
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
@@ -146,11 +112,16 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
             serial = subentry.data.get(CONF_SERIAL_NUMBER)
             if not serial or serial not in coordinator.data:
                 continue
+            if income_only is not None and serial not in income_only:
+                continue
 
             data = coordinator.data[serial]
             model = data.get("Model")
+            descriptions = LIMITED_SENSOR_DESCRIPTIONS if model in LIMITED_INVERTER_SENSOR_LIST else FULL_SENSOR_DESCRIPTIONS
             defer_currency = coordinator.defers_currency(serial)
-            currency = None if defer_currency else _currency(hass, data)
+            currency = None if defer_currency else normalize_currency_unit(
+                data.get(AlphaESSNames.CurrencyCode) or data.get("Currency"), hass.config.currency,
+            )
 
             _LOGGER.debug("Discovering sensors for model %s", model)
 
@@ -158,10 +129,13 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
 
             inverter_entities: list[SensorEntity] = []
 
-            for description in _descriptions(model):
+            for description in descriptions:
                 # Core stores the monetary unit at registration. Wait for this
                 # inverter's summary before choosing its currency or the fallback.
-                if defer_currency and description.device_class == SensorDeviceClass.MONETARY:
+                if description.device_class == SensorDeviceClass.MONETARY:
+                    if defer_currency:
+                        continue
+                elif income_only is not None:
                     continue
                 if (
                     description.key == AlphaESSNames.pev
@@ -174,6 +148,10 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
                 inverter_entities.append(
                     AlphaESSSensor(coordinator, entry, serial, description, currency, device_info=inverter_device_info)
                 )
+
+            if income_only is not None:
+                async_add_entities(inverter_entities, config_subentry_id=subentry.subentry_id)
+                continue
 
             if coordinator.ip_address_map.get(serial) or data.get(AlphaESSNames.localIP) not in (None, "", "0"):
                 inverter_entities.extend(
@@ -196,6 +174,9 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
                 inverter_entities,
                 config_subentry_id=subentry.subentry_id,
             )
+
+
+async_setup_entry = discovery_platform(_add_sensors, on_currency_ready=_add_sensors)
 
 
 class AlphaESSSensor(CoordinatorEntity, SensorEntity):

@@ -78,7 +78,6 @@ def mock_api():
         "getEvChargerConfigList",
         "getEvChargerStatusBySn",
         "getEvChargerCurrentsBySn",
-        "getIPData",
         "async_get_local_data",
         "updateChargeConfigInfo",
         "updateDisChargeConfigInfo",

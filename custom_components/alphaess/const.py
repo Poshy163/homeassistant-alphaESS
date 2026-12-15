@@ -77,11 +77,15 @@ PROFILE_PRICE_BASED = "price_based"
 PROFILE_SELF_CONSUMPTION_PLUS = "self_consumption_plus"
 PROFILE_SELF_CONSUMPTION_RESERVE = "self_consumption_reserve"
 PROFILE_LEGACY_SCHEDULE_ON_NULL = "legacy_schedule_on_null"
+CONTROL_PROFILES = [
+    PROFILE_AUTOMATIC,
+    PROFILE_PRICE_BASED,
+    PROFILE_SELF_CONSUMPTION_PLUS,
+    PROFILE_SELF_CONSUMPTION_RESERVE,
+    PROFILE_LEGACY_SCHEDULE_ON_NULL,
+]
 CONF_SCAN_INTERVAL_SECONDS = "scan_interval_seconds"
 
-KNOWN_INVERTERS = ["Storion-S5", "SMILE5-INV", "VT1000", "SMILE-T10-HV-INV", "SMILE-G3-B5-INV", "SMILE-G3-T10-INV", "SMILE-S6-HV-INV"]  # List of known inverters
-
-KNOWN_CHARGERS = ["SMILE-EVCT11", "SMILE-EVCS7"]
 # Set blacklist for certain inverters from certain sensors
 INVERTER_SETTING_BLACKLIST = [
     "VT1000"]  # Blacklist sensors for setting discharge/charge amount and sending discharge and charge amount
@@ -90,20 +94,6 @@ LIMITED_INVERTER_SENSOR_LIST = [
 
 # Inverters who do not support "getlastpowerdata"
 LOWER_INVERTER_API_CALL_LIST = ["Storion-S5"]
-
-LOCAL_API_INVERTER_BLACKLIST = []
-
-NAME = "Alpha ESS"
-ISSUE_URL = "https://github.com/CharlesGillanders/homeassistant-alphaESS/issues"
-
-STARTUP_MESSAGE = f"""
--------------------------------------------------------------------
-{NAME}
-This is a custom integration!
-If you have any issues with this you need to open an issue here:
-{ISSUE_URL}
--------------------------------------------------------------------
-"""
 
 EV_CHARGER_STATE_KEYS = {
     1: "available",

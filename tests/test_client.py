@@ -164,7 +164,7 @@ async def test_shared_session_local_data_has_no_credentials(client):
         _response({"devstatus": 1, "wifipwd": SECRET}),
         _response({"sw": "v1", "key": SECRET, "password": SECRET, "username": SECRET, "apn": SECRET}),
     ]
-    result = await client.getIPData()
+    result = await client.async_get_local_data("192.0.2.1")
     assert SECRET not in json.dumps(result)
     assert result["device_info"]["sw"] == "v1"
     assert result["status"]["devstatus"] == 1
@@ -189,7 +189,7 @@ async def test_concurrent_loggers_never_change_the_shared_address(client):
 @pytest.mark.parametrize("bad", [_response({}, status=404), _response([]), TimeoutError(), ValueError()])
 async def test_one_bad_local_resource_does_not_hide_the_other(client, bad):
     client.session.get.side_effect = [bad, _response({"sw": "v1"})]
-    assert await client.getIPData() == {"status": None, "device_info": {"sw": "v1"}}
+    assert await client.async_get_local_data("192.0.2.1") == {"status": None, "device_info": {"sw": "v1"}}
 
 
 async def test_local_timeout_covers_the_body(client, monkeypatch):
@@ -202,7 +202,7 @@ async def test_local_timeout_covers_the_body(client, monkeypatch):
         await asyncio.Event().wait()
 
     stalled.__aenter__.return_value.json.side_effect = hang
-    assert await client.getIPData() == {"status": None, "device_info": {"sw": "v1"}}
+    assert await client.async_get_local_data("192.0.2.1") == {"status": None, "device_info": {"sw": "v1"}}
 
 
 @pytest.mark.parametrize("method", ["getVerificationCode", "bindSn"])

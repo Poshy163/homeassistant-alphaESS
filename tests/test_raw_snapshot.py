@@ -201,13 +201,13 @@ class TestTheGateRetainsEveryAnswer:
     async def test_local_dongle_answers_are_kept_from_every_path(
         self, make_coordinator, mock_api
     ):
-        """getIPData bypasses the cloud gate, so each call site records it."""
+        """Both normal polling and offline fallback record the local response."""
         coordinator = make_coordinator(ip_map={SERIAL: "192.168.1.9"})
         coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
         dongle = {"status": {"connssid": "Home"}, "device_info": {"sw": "1.2"}}
         mock_api.async_get_local_data.return_value = dongle
 
-        await coordinator._fetch_per_inverter_local_data()
+        await coordinator._fetch_per_inverter_local_data({SERIAL: {}})
         record = coordinator.raw_responses()[SERIAL]["getIPData"]
         assert record == {
             "captured_at": record["captured_at"],
@@ -218,17 +218,6 @@ class TestTheGateRetainsEveryAnswer:
         coordinator._raw_responses.clear()
         await coordinator._fallback_to_local_data(RuntimeError("cloud down"))
         assert coordinator.raw_responses()[SERIAL]["getIPData"]["response"] == dongle
-
-        coordinator._raw_responses.clear()
-        mock_api.getIPData.return_value = dongle
-        mock_api.ipaddress = "192.168.1.9"
-        await coordinator._fetch_inverter_data(
-            SERIAL, {"sysSn": SERIAL, "minv": "SMILE5-INV"},
-            include_local_ip=True,
-        )
-        assert coordinator.raw_responses()[SERIAL]["getIPData"]["request"] == {
-            "ip": "192.168.1.9",
-        }
 
 
 def _subentry(subentry_type, data, unique_id):

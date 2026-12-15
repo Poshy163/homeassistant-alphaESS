@@ -1,6 +1,6 @@
 """Tests for __init__.py setup, services, migration, unload and registry helpers."""
 from types import MappingProxyType, SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import aiohttp
 import pytest
@@ -21,7 +21,6 @@ from homeassistant.helpers import entity_registry as er
 import custom_components.alphaess as init_mod
 import custom_components.alphaess.services as services
 from custom_components.alphaess import (
-    _cleanup_stale_ev_entities,
     _has_inverter_subentries,
     _migrate_devices_to_subentries,
     _migrate_entity_ids,
@@ -40,6 +39,7 @@ from custom_components.alphaess.const import (
     SUBENTRY_TYPE_EV_CHARGER,
     SUBENTRY_TYPE_INVERTER,
 )
+from custom_components.alphaess.coordinator import AlphaESSDataUpdateCoordinator
 from custom_components.alphaess.enums import AlphaESSNames
 from custom_components.alphaess.services import _resolve_coordinator_for_serial
 
@@ -385,70 +385,6 @@ class TestMigrateEntityIds:
         ent_reg.async_update_entity.assert_not_called()
 
 
-class TestCleanupStaleEvEntities:
-    def _run(self, monkeypatch, coordinator, entities):
-        ent_reg = MagicMock()
-        monkeypatch.setattr(init_mod.er, "async_get", MagicMock(return_value=ent_reg))
-        monkeypatch.setattr(
-            init_mod.er,
-            "async_entries_for_config_entry",
-            MagicMock(return_value=entities),
-        )
-        _cleanup_stale_ev_entities(MagicMock(), FakeEntry(), coordinator)
-        return ent_reg
-
-    def test_removes_pev_without_charger(self, monkeypatch, make_coordinator):
-        coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
-        entity = FakeRegistryEntry(
-            f"test_entry_{SERIAL} - {AlphaESSNames.pev.value}", "sensor.pev"
-        )
-        ent_reg = self._run(monkeypatch, coordinator, [entity])
-        ent_reg.async_remove.assert_called_once_with("sensor.pev")
-
-    def test_keeps_pev_with_connector(self, monkeypatch, make_coordinator):
-        coordinator = make_coordinator()
-        coordinator.data = {
-            SERIAL: {
-                AlphaESSNames.evchargersn: "EV123",
-                AlphaESSNames.ElectricVehiclePowerOne: 5,
-            }
-        }
-        entity = FakeRegistryEntry(
-            f"test_entry_{SERIAL} - {AlphaESSNames.pev.value}", "sensor.pev"
-        )
-        ent_reg = self._run(monkeypatch, coordinator, [entity])
-        ent_reg.async_remove.assert_not_called()
-
-    def test_removes_stale_connector(self, monkeypatch, make_coordinator):
-        coordinator = make_coordinator()
-        coordinator.data = {
-            SERIAL: {
-                AlphaESSNames.evchargersn: "EV123",
-                AlphaESSNames.ElectricVehiclePowerOne: 5,
-                AlphaESSNames.ElectricVehiclePowerTwo: None,
-            }
-        }
-        entity = FakeRegistryEntry(
-            f"test_entry_{SERIAL} - {AlphaESSNames.ElectricVehiclePowerTwo.value}",
-            "sensor.ev2",
-        )
-        ent_reg = self._run(monkeypatch, coordinator, [entity])
-        ent_reg.async_remove.assert_called_once_with("sensor.ev2")
-
-    def test_skips_unknown_serial_and_bad_uids(self, monkeypatch, make_coordinator):
-        coordinator = make_coordinator()
-        coordinator.data = {}
-        entities = [
-            FakeRegistryEntry(None, "sensor.a"),
-            FakeRegistryEntry("wrong - format", "sensor.b"),
-            FakeRegistryEntry(f"test_entry_UNKNOWN - {AlphaESSNames.pev.value}", "sensor.c"),
-            FakeRegistryEntry(f"test_entry_{SERIAL} - Unrelated", "sensor.d"),
-        ]
-        ent_reg = self._run(monkeypatch, coordinator, entities)
-        ent_reg.async_remove.assert_not_called()
-
-
 class TestResolveCoordinator:
     def test_resolves_by_serial(self, mock_hass, make_coordinator):
         coordinator = make_coordinator()
@@ -733,64 +669,21 @@ class TestMigrateEntry:
         assert "_migrated_ip" not in kwargs["options"]
 
 
-class FakeCoordinator:
-    """Stand-in for AlphaESSDataUpdateCoordinator inside async_setup_entry."""
-
-    instances = []
-
-    def __init__(self, hass, client=None, ip_address_map=None, inverter_models=None,
-                 entry=None, scan_interval=None, alt_polling_mode=False,
-                 fast_scan_interval=None, assume_schedule_flags_enabled=False):
-        self.hass = hass
-        self.assume_schedule_flags_enabled = assume_schedule_flags_enabled
-        self.api = client
-        self.ip_address_map = ip_address_map
-        self.inverter_models = inverter_models
-        self.entry = entry
-        self.scan_interval = scan_interval
-        self.alt_polling_mode = alt_polling_mode
-        self.fast_scan_interval = fast_scan_interval
-        self.data = dict(type(self).next_data)
-        self.cloud_available = type(self).next_cloud_available
-        self.enable_staged_startup = MagicMock()
-        self.defers_currency = MagicMock(return_value=False)
-        self.startup_pending = False
-        self.primary_chargers = {}
-        self.extra_chargers = {}
-        self.async_add_listener = MagicMock()
-        self._prefetched_ess_list = None
-
-        def set_prefetched_ess_list(units, *, started_at, completed_at):
-            self._prefetched_ess_list = units
-
-        self.set_prefetched_ess_list = MagicMock(side_effect=set_prefetched_ess_list)
-        self.async_config_entry_first_refresh = AsyncMock()
-        self.async_probe_periodic_readable = AsyncMock(return_value=False)
-        type(self).instances.append(self)
-
-    next_data = {}
-    next_cloud_available = True
-
-
 @pytest.fixture
 def setup_env(monkeypatch, mock_hass, mock_api):
-    """Patch __init__ collaborators for async_setup_entry tests."""
-    FakeCoordinator.instances = []
-    FakeCoordinator.next_data = {SERIAL: {"Model": "SMILE5-INV"}}
-    FakeCoordinator.next_cloud_available = True
-
-    monkeypatch.setattr(
-        init_mod, "AlphaESSClient", MagicMock(return_value=mock_api)
-    )
-    monkeypatch.setattr(
-        init_mod, "async_get_clientsession", MagicMock(return_value=MagicMock())
-    )
-    monkeypatch.setattr(init_mod, "AlphaESSDataUpdateCoordinator", FakeCoordinator)
-    monkeypatch.setattr(init_mod, "_cleanup_stale_ev_entities", MagicMock())
+    """Use the real coordinator interface and stub network calls and platform setup."""
+    factory = create_autospec(init_mod.AlphaESSDataUpdateCoordinator)
+    coordinator = factory.return_value
+    coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
+    coordinator.startup_pending = False
+    coordinator.defers_currency.return_value = False
+    coordinator.primary_chargers = {}
+    coordinator.extra_chargers = {}
+    monkeypatch.setattr(init_mod, "AlphaESSDataUpdateCoordinator", factory)
+    monkeypatch.setattr(init_mod, "AlphaESSClient", MagicMock(return_value=mock_api))
+    monkeypatch.setattr(init_mod, "async_get_clientsession", MagicMock(return_value=MagicMock()))
     monkeypatch.setattr(init_mod, "_migrate_entity_ids", MagicMock())
 
-    mock_hass.services.has_service.return_value = False
-    mock_hass.config_entries.async_entries.return_value = []
     return mock_hass, mock_api
 
 
@@ -804,10 +697,10 @@ class TestAsyncSetupEntry:
         mock_api.getESSList.return_value = discovered
 
         assert await async_setup_entry(mock_hass, entry) is True
-        coordinator = FakeCoordinator.instances[0]
-        assert entry.runtime_data is coordinator
-        assert coordinator.ip_address_map == {SERIAL: "192.168.1.9"}
-        assert coordinator._prefetched_ess_list is discovered
+        coordinator = entry.runtime_data
+        config = init_mod.AlphaESSDataUpdateCoordinator.call_args.kwargs
+        assert config["ip_address_map"] == {SERIAL: "192.168.1.9"}
+        coordinator.enable_staged_startup.assert_called_once_with(discovery_failed=False)
         coordinator.set_prefetched_ess_list.assert_called_once_with(
             discovered, started_at=10.0, completed_at=10.36,
         )
@@ -824,36 +717,57 @@ class TestAsyncSetupEntry:
         mock_hass.config_entries.async_forward_entry_setups.assert_awaited_once()
         mock_hass.services.async_register.assert_not_called()
         # Off unless the user turns it on: the default must stay fail-closed.
-        assert coordinator.assume_schedule_flags_enabled is False
-        # EV cleanup flag stored
-        update_kwargs = mock_hass.config_entries.async_update_entry.call_args.kwargs
-        assert update_kwargs["options"]["_ev_entity_cleanup_done"] is True
+        assert config["assume_schedule_flags_enabled"] is False
+        assert all("options" not in call.kwargs for call in mock_hass.config_entries.async_update_entry.call_args_list)
+
+    async def test_local_logger_fallback_requires_a_transport_failure(self, setup_env):
+        hass, api = setup_env
+        sub = _inverter_subentry(ip="192.0.2.1")
+        entry = FakeEntry(subentries={sub.subentry_id: sub})
+        api.getESSList.side_effect = [None, TimeoutError()]
+        with pytest.raises(ConfigEntryNotReady):
+            await async_setup_entry(hass, entry)
+        await async_setup_entry(hass, entry)
+        entry.runtime_data.enable_staged_startup.assert_called_once_with(discovery_failed=True)
+        entry.runtime_data.set_prefetched_ess_list.assert_not_called()
+
+    async def test_real_coordinator_defers_charger_discovery_until_after_setup(self, setup_env, monkeypatch):
+        hass, api = setup_env
+        sub = _inverter_subentry()
+        entry = FakeEntry(subentries={sub.subentry_id: sub})
+        entry.pref_disable_polling = True
+        entry.state = ConfigEntryState.SETUP_IN_PROGRESS
+        entry.async_create_background_task = MagicMock()
+
+        def immediate(*args, **kwargs):
+            coordinator = AlphaESSDataUpdateCoordinator(*args, **kwargs)
+            coordinator.throttle_multiplier = 0
+            return coordinator
+
+        monkeypatch.setattr(init_mod, "AlphaESSDataUpdateCoordinator", immediate)
+        api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
+        api.getLastPowerData.return_value = {"soc": 0, "ppv": 400}
+        await async_setup_entry(hass, entry)
+        entry.async_create_background_task.assert_called_once()
+        assert entry.runtime_data.startup_pending
+        api.getEvChargerConfigList.assert_not_awaited()
+        await entry.async_create_background_task.call_args.args[1]
+        assert not entry.runtime_data.startup_pending
+        api.getEvChargerConfigList.assert_awaited_once()
+        api.getLastPowerData.assert_awaited_once()
 
     async def test_the_assume_option_reaches_the_coordinator(self, setup_env):
         mock_hass, mock_api = setup_env
         sub = _inverter_subentry()
         entry = FakeEntry(
             subentries={sub.subentry_id: sub},
-            options={"_ev_entity_cleanup_done": True, CONF_ASSUME_SCHEDULE_FLAGS: True},
+            options={CONF_ASSUME_SCHEDULE_FLAGS: True},
         )
         mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
 
         await async_setup_entry(mock_hass, entry)
 
-        assert FakeCoordinator.instances[0].assume_schedule_flags_enabled is True
-
-    async def test_services_not_reregistered(self, setup_env):
-        mock_hass, mock_api = setup_env
-        mock_hass.services.has_service.return_value = True
-        sub = _inverter_subentry()
-        entry = FakeEntry(
-            subentries={sub.subentry_id: sub},
-            options={"_ev_entity_cleanup_done": True},
-        )
-        mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
-
-        await async_setup_entry(mock_hass, entry)
-        mock_hass.services.async_register.assert_not_called()
+        assert init_mod.AlphaESSDataUpdateCoordinator.call_args.kwargs["assume_schedule_flags_enabled"] is True
 
     async def test_auth_failure_raises(self, setup_env):
         mock_hass, mock_api = setup_env
@@ -970,7 +884,7 @@ class TestAsyncSetupEntry:
         sub = _inverter_subentry()
         entry = FakeEntry(
             subentries={sub.subentry_id: sub},
-            options={"_needs_device_cleanup": True, "_ev_entity_cleanup_done": True},
+            options={"_needs_device_cleanup": True},
         )
         mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
         migration = MagicMock(return_value=False)
@@ -986,7 +900,7 @@ class TestAsyncSetupEntry:
         self, setup_env, monkeypatch,
     ):
         mock_hass, mock_api = setup_env
-        FakeCoordinator.next_data = {
+        init_mod.AlphaESSDataUpdateCoordinator.return_value.data = {
             SERIAL: {
                 "Model": "SMILE5-INV",
                 AlphaESSNames.evchargersn: "EV777",
@@ -996,7 +910,6 @@ class TestAsyncSetupEntry:
         sub = _inverter_subentry()
         entry = FakeEntry(
             subentries={sub.subentry_id: sub},
-            options={"_ev_entity_cleanup_done": True},
         )
         mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
         migrate = MagicMock(return_value={SERIAL: "charger-info"})
@@ -1011,54 +924,19 @@ class TestAsyncSetupEntry:
         await async_setup_entry(mock_hass, entry)
         mock_hass.config_entries.async_add_subentry.assert_not_called()
 
-    async def test_cleanup_skipped_when_cloud_unavailable(self, setup_env):
-        mock_hass, mock_api = setup_env
-        FakeCoordinator.next_cloud_available = False
-        sub = _inverter_subentry()
-        entry = FakeEntry(subentries={sub.subentry_id: sub})
-        mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
-
-        await async_setup_entry(mock_hass, entry)
-        init_mod._cleanup_stale_ev_entities.assert_not_called()
-
-    async def test_invalid_scan_interval_options(self, setup_env):
+    @pytest.mark.parametrize(("full", "fast", "seconds"), [("bad", "junk", (60, 15)), (60, 1, (60, 10))])
+    async def test_invalid_intervals_fall_back_or_clamp(self, setup_env, full, fast, seconds):
         mock_hass, mock_api = setup_env
         sub = _inverter_subentry()
         entry = FakeEntry(
             subentries={sub.subentry_id: sub},
-            options={
-                "scan_interval_seconds": "not-a-number",
-                "fast_scan_interval_seconds": "junk",
-                "alt_polling_mode": True,
-                "_ev_entity_cleanup_done": True,
-            },
+            options={"scan_interval_seconds": full, "fast_scan_interval_seconds": fast, "alt_polling_mode": True},
         )
         mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
-
         await async_setup_entry(mock_hass, entry)
-        coordinator = FakeCoordinator.instances[0]
-        assert coordinator.scan_interval.total_seconds() == 60
-        assert coordinator.fast_scan_interval.total_seconds() == 15
-        assert coordinator.alt_polling_mode is True
-
-    async def test_fast_scan_interval_is_clamped_to_ten_seconds(self, setup_env):
-        mock_hass, mock_api = setup_env
-        sub = _inverter_subentry()
-        entry = FakeEntry(
-            subentries={sub.subentry_id: sub},
-            options={
-                "scan_interval_seconds": 60,
-                "fast_scan_interval_seconds": 1,
-                "alt_polling_mode": True,
-                "_ev_entity_cleanup_done": True,
-            },
-        )
-        mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
-
-        await async_setup_entry(mock_hass, entry)
-
-        coordinator = FakeCoordinator.instances[0]
-        assert coordinator.fast_scan_interval.total_seconds() == 10
+        config = init_mod.AlphaESSDataUpdateCoordinator.call_args.kwargs
+        assert (config["scan_interval"].total_seconds(), config["fast_scan_interval"].total_seconds()) == seconds
+        assert config["alt_polling_mode"] is True
 
 
 class TestMigrateRenamedUniqueIds:

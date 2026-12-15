@@ -1069,11 +1069,7 @@ class TestDiagnosticsAndEvDiscovery:
 
         with caplog.at_level(logging.INFO):
             for _ in range(2):
-                await coordinator._fetch_inverter_data(
-                    SERIAL,
-                    {"minv": "SMILE5-INV"},
-                    get_ev=True,
-                )
+                await coordinator._fetch_inverter_data(SERIAL, {"minv": "SMILE5-INV"})
 
         warnings = [
             record
@@ -1160,18 +1156,12 @@ class TestUpstreamPollingEdges:
         coordinator._parse_inverter_data = lambda _payload: {
             "Model": "SMILE5-INV"
         }
-        coordinator._fetch_per_inverter_local_data = AsyncMock()
         coordinator._async_refresh_periodic_schedules = AsyncMock()
 
         data = await coordinator._async_update_data()
 
         assert data[SERIAL]["Model"] == "SMILE5-INV"
-        coordinator._fetch_inverter_data.assert_awaited_once_with(
-            SERIAL,
-            current,
-            get_ev=True,
-            include_local_ip=True,
-        )
+        coordinator._fetch_inverter_data.assert_awaited_once_with(SERIAL, current)
 
     async def test_fast_poll_propagates_body_auth_failure(
         self, make_coordinator, mock_api

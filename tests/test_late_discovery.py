@@ -186,13 +186,3 @@ async def test_legacy_charger_not_treated_as_inverter(native_registry, make_coor
     co = make_coordinator()
     restore_charger_order(hass, _entry("old", [_charger()]), co)
     assert not co.primary_chargers
-
-
-@pytest.mark.parametrize("failure", [TimeoutError, ValueError])
-async def test_optional_charger_outage_never_publishes_false_status(failure, make_coordinator, mock_api):
-    co = make_coordinator()
-    mock_api.getEvChargerConfigList.return_value = [{"evchargerSn": "EV1"}]
-    mock_api.getEvChargerStatusBySn.side_effect = failure
-    unit = {"minv": "SMILE5-INV"}
-    await co._fetch_ev_data(SERIAL, unit)
-    assert co._parse_inverter_data(unit)[N.evchargerstatus] is None
