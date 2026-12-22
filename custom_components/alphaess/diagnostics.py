@@ -10,9 +10,10 @@ from homeassistant.helpers.redact import async_redact_data
 
 from .client import SECRET_FIELDS
 from .coordinator import AlphaESSDataUpdateCoordinator
+from .energy import ENERGY_CYCLES
 from .enums import AlphaESSNames
 
-TO_REDACT_CONFIG = SECRET_FIELDS | {"_migrated_ip", "ip_address"}
+TO_REDACT_CONFIG = SECRET_FIELDS | {"_migrated_ip", "ip_address", ENERGY_CYCLES}
 
 # AlphaESSNames is a str-mixin enum, so members hash/compare as their values
 # and can be used directly alongside plain string keys.

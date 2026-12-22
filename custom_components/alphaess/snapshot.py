@@ -100,6 +100,11 @@ def _serial_map(
         if scope != RAW_ACCOUNT_SCOPE:
             _add(inverters, scope)
         _collect_ids(endpoints, inverters, chargers)
+        # A later empty config list can outlive the final status poll. Its
+        # response may omit the serial, leaving only the positional argument.
+        args = endpoints.get("getEvChargerStatusBySn", {}).get("request", {}).get("args", [])
+        if len(args) > 1:
+            _add(chargers, args[1])
 
     mapping = {serial: f"inverter_{idx}" for idx, serial in enumerate(inverters, start=1)}
     mapping.update({

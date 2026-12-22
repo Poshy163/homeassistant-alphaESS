@@ -1028,6 +1028,7 @@ class TestWriteFailureEdges:
         """Write-denied has no usable store; even a defensive direct call
         must refuse rather than read as success."""
         coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {}}
         coordinator._periodic_readable[SERIAL] = True
         coordinator._periodic_write_denied.add(SERIAL)
 

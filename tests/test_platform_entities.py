@@ -469,6 +469,7 @@ class TestSwitchEntity:
         # A definitive 6017 read switches to the legacy backup view, which
         # the complete polled data supports; write-denied stays fail-closed.
         coordinator._periodic_readable[SERIAL] = False
+        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
         assert switch.available is True
         coordinator._periodic_readable[SERIAL] = True
         coordinator._periodic_write_denied.add(SERIAL)
@@ -674,6 +675,7 @@ class TestTimeEntity:
         # A definitive 6017 read switches to the legacy backup view, which
         # the complete polled data supports; write-denied stays fail-closed.
         coordinator._periodic_readable[SERIAL] = False
+        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
         assert entity.available is True
         coordinator._periodic_readable[SERIAL] = True
         coordinator._periodic_write_denied.add(SERIAL)
@@ -704,6 +706,7 @@ class TestRecordedScheduleFlagsBinarySensor:
         data["ctrDis"] = 0
         coordinator.data = {SERIAL: data}
         coordinator._periodic_readable[SERIAL] = False
+        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
         coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
 
         entity = self._make(coordinator)
@@ -718,6 +721,7 @@ class TestRecordedScheduleFlagsBinarySensor:
         data["ctrDis"] = 0
         coordinator.data = {SERIAL: data}
         coordinator._periodic_readable[SERIAL] = False
+        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
         coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
 
         assert self._make(coordinator).is_on is True
@@ -801,6 +805,7 @@ class TestScheduleFlagsDoNotGateEditing:
         data["ctrDis"] = 0
         coordinator.data = {SERIAL: data}
         coordinator._periodic_readable[SERIAL] = False
+        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
         coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
         return coordinator
 
@@ -1136,6 +1141,13 @@ class TestSwitchStateSurvivesRestart:
         ))
         await switch.async_added_to_hass()
         assert SERIAL not in coordinator._periodic_enable_intent
+        assert coordinator.reserve_veto_active(SERIAL)
+        reloaded = make_coordinator()
+        restored = self._switch(reloaded)
+        restored.async_get_last_extra_data = AsyncMock(return_value=switch.extra_restore_state_data)
+        await restored.async_added_to_hass()
+        assert reloaded.reserve_veto_active(SERIAL)
+        assert SERIAL not in reloaded._periodic_enable_intent
 
     @pytest.mark.parametrize(
         "attributes",
@@ -1291,6 +1303,7 @@ class TestUnsetSlotDisplay:
         data["ctrDis"] = 0
         coordinator.data = {SERIAL: data}
         coordinator._periodic_readable[SERIAL] = False
+        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
         coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
 
         assert coordinator.data[SERIAL][AlphaESSNames.ChargeTime1] == (

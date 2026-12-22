@@ -24,8 +24,21 @@ _LOGGER = logging.getLogger(__name__)
 
 def _known_charger_model(model: str | None) -> str | None:
     """Return useful model metadata rather than a missing-model placeholder."""
-    model = model.strip() if model else ""
+    model = model.strip() if isinstance(model, str) else ""
     return model if model and model.casefold() != "unknown" else None
+
+
+def logger_metadata(data: dict) -> dict[str, str]:
+    """Preserve the registry's known versions when a logger read is partial."""
+    ip = data.get(AlphaESSNames.localIP)
+    if not ip or ip == "0" or data.get(AlphaESSNames.deviceStatus) is None:
+        return {}
+    metadata = {"configuration_url": f"http://{ip}"}
+    if sw := data.get(AlphaESSNames.softwareVersion):
+        metadata["sw_version"] = sw
+    if hw := data.get(AlphaESSNames.hardwareVersion):
+        metadata["hw_version"] = hw
+    return metadata
 
 
 def build_inverter_device_info(
@@ -34,17 +47,6 @@ def build_inverter_device_info(
 ) -> DeviceInfo:
     """Build DeviceInfo for an inverter."""
     serial_upper = serial.upper()
-
-    # Pass optional fields only when known: DeviceInfo hands the registry only
-    # the fields that are set, so a missing value leaves the device unchanged.
-    local_metadata = {}
-    local_ip = data.get(AlphaESSNames.localIP)
-    if local_ip and local_ip != "0" and data.get(AlphaESSNames.deviceStatus) is not None:
-        local_metadata = {
-            "sw_version": data.get(AlphaESSNames.softwareVersion),
-            "hw_version": data.get(AlphaESSNames.hardwareVersion),
-            "configuration_url": f"http://{local_ip}",
-        }
 
     return DeviceInfo(
         identifiers={(DOMAIN, serial_upper)},
@@ -55,7 +57,7 @@ def build_inverter_device_info(
         model=data.get("Model"),
         serial_number=serial,
         name=f"Alpha ESS Energy Statistics : {serial_upper}",
-        **local_metadata,
+        **logger_metadata(data),
     )
 
 

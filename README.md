@@ -98,9 +98,13 @@ If the first power reading is missing, the integration checks the other measurem
 
 Schedule checks, charger discovery and local diagnostics run in the background. All stages share the same cloud rate limit.
 
+Income sensors wait for the first successful summary from their own inverter. If that request times out, the next successful full poll supplies the currency. A valid summary without a currency uses Home Assistant's configured currency.
+
 **Wait for the relevant control to become available before sending a command.** Battery and EV writes are blocked while startup is incomplete. Automations that run at Home Assistant startup should wait for their target entity instead of using a fixed delay. A charger or connector that first appears on a later poll is added automatically.
 
 Availability is tracked per inverter. A working system on the same account cannot make another system's missing power data look current. A failed power read can leave daily energy available. If an inverter repeatedly fails, the integration spaces out retries while continuing to poll the others. [Local diagnostics](#local-inverter-support) can still work during a cloud outage.
+
+After three consecutive failures, the integration retries that inverter at its first opportunity at least five poll ticks later. Routine polls read power near the end to keep readings fresh when AlphaESS slows an account down. If the remaining requests take longer than twice the full poll interval, the oldest readings can still become unavailable. Check **Last Successful Power Update** and **Telemetry Stale** before using power data in an automation.
 
 ## New read-only entities
 
@@ -187,6 +191,11 @@ Apply and Discard are temporarily unavailable while an Apply transaction is in
 flight. If another entity edit arrives before that transaction finishes, the
 accepted snapshot is reported and the newer edit remains pending for another
 Apply.
+
+If the schedule source changes between the periodic and legacy APIs during
+an edit, discard the draft and review the new values before editing again.
+An intervening service call or duration button cannot move an edit from one
+schedule to the other.
 
 The entity UI exposes the first two charge periods and first two discharge
 periods. When a readable periodic schedule already exists, editing those periods
@@ -581,6 +590,12 @@ serial in lower case. Additional chargers include their own serial in the
 ID. The integration tracks chargers by serial so a reordered API list does
 not redirect a button to a different charger.
 
+If Home Assistant cannot identify the original charger reliably, the old
+buttons stay unavailable. Use the controls linked to a confirmed serial.
+The charger count and current setting keep their existing IDs while other
+chargers remain. They may appear under the inverter after a reload without
+the primary charger.
+
 **Can Start Charging** and **Can Stop Charging** are advisory. Once the
 inverter is online and the charger is discovered, the buttons send requests
 even when the status is missing or already appears to match. AlphaESS
@@ -618,6 +633,9 @@ The integration requests the current date in the [inverter time zone](#inverter-
 **Daily Energy Date** shows the date AlphaESS actually returned. If a reading
 arrives late, its source date determines the cycle. A missing or invalid date
 makes the seven daily energy totals and both derived solar readings unavailable.
+After accepting a newer day, the integration rejects older samples and
+dates beyond the requested day. Changing a site's time zone keeps the
+current day's reset timestamp until the next valid day begins.
 
 When an account first loads after the upgrade, Home Assistant records a one-time
 cutoff. These nine totals begin publishing a `last_reset` timestamp when the
@@ -836,6 +854,11 @@ systems where AlphaESS refuses the periodic read with `6017`. The portal
 documents one legacy discharge update per 24 hours. The integration's
 readback verifies the cloud setting. Check **Battery Backup Reserve** in the
 app to confirm the effect on your inverter.
+
+If Home Assistant has a confirmed enabled timer, a missing or denied periodic
+schedule cannot establish that the timer was disabled. Confirm the mode in
+the AlphaESS app. If the periodic schedule is available, use **Automatic** to
+turn off both schedule switches and Apply before selecting the reserve profile.
 
 If you leave the backup reserve profile, an existing **Battery Backup Reserve**
 entity keeps its ID and history and becomes unavailable. Selecting the reserve

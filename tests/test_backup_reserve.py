@@ -35,6 +35,7 @@ def reserve(make_coordinator, mock_hass, mock_api):
     entry = FakeEntry(subentries={"one": inverter})
     coordinator = make_coordinator(entry=entry)
     coordinator.data = {SERIAL: {"Model": "SMILE-G3"}}
+    coordinator._record_connectivity(SERIAL, True)
     entry.runtime_data = coordinator
     mock_hass.config_entries.async_entries.return_value = [entry]
     mock_api.getTimeChargeBySn.return_value = EMPTY
@@ -74,7 +75,9 @@ async def test_action_changes_only_legacy_reserve_and_reads_back(reserve, mock_a
         ("getTimeChargeBySn", _daily_schedule()),
         ("getTimeChargeBySn", _daily_schedule(grid_charge=0, discharge_enabled=None)),
         ("getTimeChargeBySn", _daily_schedule(grid_charge=0, discharge_enabled=0, discharge=[{}])),
+        ("getTimeChargeBySn", {**_daily_schedule(grid_charge=0, discharge_enabled=0), "executeCycleType": False}),
         ("getChargeConfigInfo", None),
+        ("getChargeConfigInfo", {"gridCharge": 0}),
         ("getChargeConfigInfo", _legacy_charge(enabled=1)),
         ("getDisChargeConfigInfo", _legacy_discharge(enabled=1)),
         ("getDisChargeConfigInfo", _legacy_discharge(limit="abc", enabled=0)),
@@ -111,16 +114,20 @@ async def test_readback_mismatch_exposes_actual_value(reserve, mock_api):
 
 
 @pytest.mark.parametrize("store", ["_periodic_enable_intent", "_periodic_enable_sent"])
-async def test_zero_periodic_flags_do_not_override_a_known_enabled_switch(reserve, mock_api, store):
-    mock_api.getTimeChargeBySn.return_value = _daily_schedule(grid_charge=0, discharge_enabled=0)
+@pytest.mark.parametrize("reply", [EMPTY, _api_error(6017), _daily_schedule(grid_charge=0, discharge_enabled=0)])
+async def test_inconclusive_read_cannot_override_a_known_enabled_switch(reserve, mock_api, store, reply):
+    mock_api.getTimeChargeBySn.side_effect = [reply, reply]
     getattr(reserve, store)[SERIAL] = {"ctrDisCycle": 1}
+    await reserve.async_probe_periodic_readable(SERIAL)
+    reserve._backup_reserves[SERIAL] = 10
+    assert reserve.backup_reserve_value(SERIAL) is None
     with pytest.raises(HomeAssistantError, match="disabled timed schedules"):
         await reserve.async_set_backup_reserve(SERIAL, 30)
     mock_api.updateDisChargeConfigInfo.assert_not_awaited()
 
 
 async def test_profile_value_and_api_errors(reserve, mock_api):
-    with pytest.raises(HomeAssistantError, match="profile"):
+    with pytest.raises(HomeAssistantError, match="inverter"):
         await reserve.async_set_backup_reserve("another-inverter", 20)
     with pytest.raises(HomeAssistantError, match="whole percentage"):
         await reserve.async_set_backup_reserve(SERIAL, 20.9)
@@ -138,6 +145,17 @@ async def test_reconfiguring_during_reads_prevents_write(reserve, mock_api):
 
     mock_api.getDisChargeConfigInfo.side_effect = change_profile
     with pytest.raises(HomeAssistantError, match="profile changed"):
+        await reserve.async_set_backup_reserve(SERIAL, 30)
+    mock_api.updateDisChargeConfigInfo.assert_not_awaited()
+
+
+async def test_timer_restored_during_reserve_read_prevents_write(reserve, mock_api):
+    def restore_switch(serial):
+        reserve.remember_reserve_veto(serial)
+        return _legacy_discharge(enabled=0)
+
+    mock_api.getDisChargeConfigInfo.side_effect = restore_switch
+    with pytest.raises(HomeAssistantError, match="enabled schedule"):
         await reserve.async_set_backup_reserve(SERIAL, 30)
     mock_api.updateDisChargeConfigInfo.assert_not_awaited()
 

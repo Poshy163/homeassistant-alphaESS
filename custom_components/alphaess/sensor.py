@@ -19,7 +19,7 @@ from .const import (
 from .coordinator import AlphaESSDataUpdateCoordinator
 from .currency import normalize_currency_unit
 from .device import build_inverter_device_info
-from .discovery import charger_devices, discovery_platform
+from .discovery import charger_devices, discovery_platform, household_on_inverter
 from .energy import RESET_AFTER, reset_time
 from .entity import configure_entity_identity
 from .enums import AlphaESSNames
@@ -139,7 +139,7 @@ def _add_sensors(hass, entry, async_add_entities, income_only: set[str] | None =
                     continue
                 if (
                     description.key == AlphaESSNames.pev
-                    and data.get(AlphaESSNames.evchargersn) is None
+                    and not coordinator.has_ev_chargers(serial)
                     and not any(data.get(key) is not None for key in EV_CONNECTOR_POWER_KEYS)
                 ):
                     continue
@@ -167,6 +167,12 @@ def _add_sensors(hass, entry, async_add_entities, income_only: set[str] | None =
                     )
                     for description in EV_CHARGING_DETAILS
                     if not extra or description.key != AlphaESSNames.evchargercount
+                )
+
+            if household_on_inverter(coordinator, serial):
+                count = next(d for d in EV_CHARGING_DETAILS if d.key == AlphaESSNames.evchargercount)
+                inverter_entities.append(
+                    AlphaESSSensor(coordinator, entry, serial, count, currency, device_info=inverter_device_info)
                 )
 
             inverter_entities.extend(inverter_sensors(coordinator, entry, serial, inverter_device_info))
@@ -246,7 +252,7 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
             and not self._coordinator.inverter_cloud_available(self._serial)
         ):
             return False
-        if self._key in EV_RELATED_KEYS and serial_data.get(AlphaESSNames.evchargersn) is None:
+        if self._key in EV_RELATED_KEYS and not self._coordinator.has_ev_chargers(self._serial):
             return False
 
         if self._key in DATED_TOTALS:

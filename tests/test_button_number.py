@@ -72,6 +72,7 @@ def _seed_periodic_unreadable(coordinator) -> None:
     """Seed entity data for a system whose periodic read answered 6017."""
     coordinator.data = {SERIAL: _complete_schedule_data()}
     coordinator._periodic_readable[SERIAL] = False
+    coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
 
 
 def _periodic_schedule() -> dict:
@@ -262,6 +263,7 @@ class TestButtonNotificationsDisabled:
 
 class TestButtonPress:
     def _make_ev_button(self, coordinator, mock_hass, key, notifications_off=True):
+        coordinator.data.setdefault(SERIAL, {})[AlphaESSNames.evchargersn] = "EV123"
         subentry = _inverter_subentry(disable_notifications=notifications_off)
         entry = _entry_for([subentry], coordinator)
         button = AlphaESSBatteryButton(
@@ -1169,7 +1171,7 @@ class TestAlphaEVNumber:
 
     async def test_set_value(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {}}
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         entity = self._make(coordinator)
 
         await entity.async_set_native_value(10.0)
@@ -1183,7 +1185,7 @@ class TestAlphaEVNumber:
         from alphaess.alphaess import AlphaESSApiError
 
         coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {}}
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         entity = self._make(coordinator)
         mock_api.setEvChargerCurrentsBySn.side_effect = AlphaESSApiError(
             code=6008, description="Set failed"
@@ -1213,7 +1215,7 @@ class TestAlphaEVNumber:
         self, make_coordinator, mock_api
     ):
         coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {}}
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         entity = self._make(coordinator)
         mock_api.setEvChargerCurrentsBySn.side_effect = OSError("boom")
 

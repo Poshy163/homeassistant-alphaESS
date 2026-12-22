@@ -40,6 +40,7 @@ def _account(make_coordinator, profile=None):
     coordinator = make_coordinator(entry=entry)
     entry.runtime_data = coordinator
     coordinator.data = {SERIAL: {"Model": "SMILE5-INV"}}
+    coordinator._record_connectivity(SERIAL, True)
     return entry, coordinator
 
 

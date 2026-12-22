@@ -10,7 +10,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .const import CONF_SERIAL_NUMBER, DOMAIN, SUBENTRY_TYPE_INVERTER
-from .device import async_migrate_charger_devices
+from .device import async_migrate_charger_devices, logger_metadata
 from .enums import AlphaESSNames as N
 
 if TYPE_CHECKING:
@@ -18,6 +18,12 @@ if TYPE_CHECKING:
     from .coordinator import AlphaESSDataUpdateCoordinator
 
 _CONNECTORS = (N.ElectricVehiclePowerOne, N.ElectricVehiclePowerTwo, N.ElectricVehiclePowerThree, N.ElectricVehiclePowerFour)
+_PRIMARY_ENTITIES = {
+    "button": (N.startcharging, N.stopcharging),
+    "binary_sensor": (N.canstartcharging, N.canstopcharging),
+    "sensor": (N.evchargersn, N.evchargermodel, N.evchargerstatus, N.evchargerstatusraw, N.evchargercount),
+    "number": (N.EVChargerCurrentSetting,),
+}
 
 
 @callback
@@ -28,13 +34,24 @@ def restore_charger_order(hass: HomeAssistant, entry: AlphaESSConfigEntry, coord
     for sub in entry.subentries.values():
         if sub.subentry_type != SUBENTRY_TYPE_INVERTER or not (serial := sub.data.get(CONF_SERIAL_NUMBER)):
             continue
-        uid = f"{entry.entry_id}_{serial} - {N.evchargersn.value}"
-        if entity_id := registry.async_get_entity_id("sensor", DOMAIN, uid):
-            entity = registry.async_get(entity_id)
-            if entity and entity.device_id and (device := devices.async_get(entity.device_id)):
-                for domain, charger in device.identifiers:
-                    if domain == DOMAIN and charger.upper() != serial.upper():
-                        coordinator.primary_chargers[serial] = charger
+        candidates: set[str] = set()
+        registered = False
+        for platform, names in _PRIMARY_ENTITIES.items():
+            for name in names:
+                uid = f"{entry.entry_id}_{serial} - {name.value}"
+                if not (entity_id := registry.async_get_entity_id(platform, DOMAIN, uid)):
+                    continue
+                registered = True
+                entity = registry.async_get(entity_id)
+                if entity and entity.device_id and (device := devices.async_get(entity.device_id)):
+                    candidates.update(
+                        charger for domain, charger in device.identifiers
+                        if domain == DOMAIN and charger.upper() != serial.upper()
+                    )
+        if registered:
+            # An unresolved historical ID must never follow the first API row.
+            # Serial-specific controls can still be discovered independently.
+            coordinator.primary_chargers[serial] = candidates.pop() if len(candidates) == 1 else None
 
 
 def topology(coordinator: AlphaESSDataUpdateCoordinator) -> tuple:
@@ -43,7 +60,7 @@ def topology(coordinator: AlphaESSDataUpdateCoordinator) -> tuple:
         (serial, data.get("Model"), data.get(N.evchargersn), data.get(N.evchargermodel),
          tuple((sn, values.get(N.evchargermodel)) for sn, values in coordinator.extra_chargers.get(serial, {}).items()),
          tuple(data.get(k) is not None for k in _CONNECTORS), data.get(N.localIP), data.get(N.softwareVersion),
-         data.get(N.hardwareVersion))
+         data.get(N.hardwareVersion), data.get(N.deviceStatus) is not None)
         for serial, data in coordinator.data.items()
     )
 
@@ -74,13 +91,10 @@ def async_watch_topology(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> Non
         # Local logger metadata may arrive only after the inverter was added.
         registry = dr.async_get(hass)
         for serial, data in coordinator.data.items():
-            if data.get(N.localIP) and data.get(N.deviceStatus) is not None:
+            if metadata := logger_metadata(data):
                 device = registry.async_get_device_by_identifier((DOMAIN, serial.upper()), entry.entry_id)
                 if device:
-                    registry.async_update_device(
-                        device.id, sw_version=data.get(N.softwareVersion), hw_version=data.get(N.hardwareVersion),
-                        configuration_url=f"http://{data[N.localIP]}",
-                    )
+                    registry.async_update_device(device.id, **metadata)
         for discover_platform, _ in coordinator.discovery_callbacks:
             discover_platform()
         previous = current
@@ -96,6 +110,13 @@ def charger_devices(coordinator, serial):
     for sn in coordinator.extra_chargers.get(serial, {}):
         if info := coordinator.charger_device_info.get((serial, sn)):
             yield sn, info, True
+
+
+def household_on_inverter(coordinator, serial: str) -> bool:
+    """Keep household entities when only serial-specific chargers can be nested."""
+    return not coordinator.data[serial].get(N.evchargersn) and any(
+        (serial, sn) in coordinator.charger_device_info for sn in coordinator.extra_chargers.get(serial, {})
+    )
 
 
 def discovery_platform(build: Callable, *, on_currency_ready: Callable | None = None) -> Callable:

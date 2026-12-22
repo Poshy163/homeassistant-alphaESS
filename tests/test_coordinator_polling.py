@@ -142,7 +142,7 @@ class TestEvControl:
     ):
         """The status is only as fresh as the last poll, so don't refuse on it."""
         coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {AlphaESSNames.evchargerstatusraw: 3}}
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargerstatusraw: 3, AlphaESSNames.evchargersn: "EV123"}}
         await coordinator.control_ev(SERIAL, "EV123", "1")
         mock_api.remoteControlEvCharger.assert_awaited_once_with(
             sysSn=SERIAL, evchargerSn="EV123", controlMode=1
@@ -153,7 +153,7 @@ class TestEvControl:
     ):
         """No status used to block every command indefinitely."""
         coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {}}
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         await coordinator.control_ev(SERIAL, "EV123", "1")
         mock_api.remoteControlEvCharger.assert_awaited_once_with(
             sysSn=SERIAL, evchargerSn="EV123", controlMode=1
@@ -161,7 +161,7 @@ class TestEvControl:
 
     async def test_control_ev_allowed(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {AlphaESSNames.evchargerstatusraw: 2}}
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargerstatusraw: 2, AlphaESSNames.evchargersn: "EV123"}}
         await coordinator.control_ev(SERIAL, "EV123", "1")
         mock_api.remoteControlEvCharger.assert_awaited_once_with(
             sysSn=SERIAL, evchargerSn="EV123", controlMode=1
@@ -169,6 +169,7 @@ class TestEvControl:
 
     async def test_set_ev_charger_current(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         await coordinator.set_ev_charger_current(SERIAL, 16)
         mock_api.setEvChargerCurrentsBySn.assert_awaited_once_with(
             sysSn=SERIAL, currentsetting=16
@@ -179,6 +180,7 @@ class TestEvControl:
         self, make_coordinator, mock_api
     ):
         coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         mock_api.setEvChargerCurrentsBySn.side_effect = _api_error(6042)
 
         with pytest.raises(AlphaESSApiError):
@@ -190,6 +192,7 @@ class TestEvControl:
         self, make_coordinator, mock_api
     ):
         coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         mock_api.setEvChargerCurrentsBySn.side_effect = aiohttp.ClientError("offline")
 
         with pytest.raises(aiohttp.ClientError, match="offline"):
@@ -201,6 +204,7 @@ class TestEvControl:
         self, make_coordinator, mock_api
     ):
         coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         mock_api.remoteControlEvCharger.side_effect = _api_error(6042)
 
         with pytest.raises(AlphaESSApiError):
@@ -328,9 +332,10 @@ class TestChargeDischargeCommands:
         coordinator.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
         mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
 
-        await coordinator.update_charge("batHighCap", SERIAL, 60)
-
-        mock_api.setTimeChargeBySn.assert_awaited_once()
+        with pytest.raises(ScheduleWriteError):
+            await coordinator.update_charge("batHighCap", SERIAL, 60)
+        mock_api.getTimeChargeBySn.assert_not_awaited()
+        mock_api.setTimeChargeBySn.assert_not_awaited()
         coordinator.async_set_updated_data.assert_not_called()
 
     async def test_update_charge_fails_closed_when_periodic_read_is_inconclusive(
@@ -521,8 +526,7 @@ class TestNormalPolling:
     async def test_backoff_skips_inverter(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
         _configure_success_api(mock_api)
-        coordinator._inverter_error_count[SERIAL] = 3
-        coordinator._poll_tick_count = 0  # next tick = 1, 1 % 5 != 0 -> skip
+        coordinator._retry_poll_tick[SERIAL] = 5
 
         data = await coordinator._async_update_data()
         assert SERIAL not in data
@@ -531,8 +535,8 @@ class TestNormalPolling:
     async def test_backoff_retry_cycle(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
         _configure_success_api(mock_api)
-        coordinator._inverter_error_count[SERIAL] = 3
-        coordinator._poll_tick_count = 4  # next tick = 5, 5 % 5 == 0 -> retry
+        coordinator._retry_poll_tick[SERIAL] = 5
+        coordinator._poll_tick_count = 4
 
         data = await coordinator._async_update_data()
         assert SERIAL in data
@@ -821,8 +825,7 @@ class TestAltPolling:
     async def test_fast_poll_backoff(self, make_coordinator, mock_api):
         coordinator = make_coordinator(alt=True)
         self._prime_fast_mode(coordinator)
-        coordinator._inverter_error_count[SERIAL] = 3
-        coordinator._poll_tick_count = 0  # tick 1 -> skip
+        coordinator._retry_poll_tick[SERIAL] = 5
 
         data = await coordinator._async_update_data()
         assert SERIAL in data
@@ -831,8 +834,8 @@ class TestAltPolling:
     async def test_fast_poll_backoff_retry(self, make_coordinator, mock_api):
         coordinator = make_coordinator(alt=True)
         self._prime_fast_mode(coordinator)
-        coordinator._inverter_error_count[SERIAL] = 3
-        coordinator._poll_tick_count = 4  # tick 5 -> retry
+        coordinator._retry_poll_tick[SERIAL] = 5
+        coordinator._poll_tick_count = 4
         mock_api.getLastPowerData.return_value = {"soc": 1}
         mock_api.getOneDateEnergyBySn.return_value = {"epv": 2.0}
 
@@ -1078,6 +1081,7 @@ class TestThrottle:
         monkeypatch.setattr(coordinator_module, "asyncio", fake_asyncio)
         mock_api.getESSList.return_value = []
 
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         await coordinator._read(mock_api.getESSList)
         await coordinator.set_ev_charger_current(SERIAL, 16)
 
@@ -1090,6 +1094,7 @@ class TestThrottle:
         self, make_coordinator, mock_api
     ):
         coordinator = make_coordinator()
+        coordinator.data = {SERIAL: {AlphaESSNames.evchargersn: "EV123"}}
         read_entered = asyncio.Event()
         release_read = asyncio.Event()
 

@@ -183,14 +183,12 @@ def _seed(
     readable: bool | None = True,
     poinv: float | None = 5.0,
 ):
-    """Seed coordinator entity data and the periodic snapshot.
-
-    ``charge``/``discharge`` seed only ``coordinator.data`` (the entity view);
-    the periodic store is the only schedule store the coordinator keeps.
-    """
+    """Seed coordinator entity data and the selected schedule store."""
     charge = deepcopy(charge or _legacy_charge())
     discharge = deepcopy(discharge or _legacy_discharge())
     coordinator.data = {SERIAL: _entity_data(charge, discharge, poinv=poinv)}
+    if readable is False:
+        coordinator._legacy_schedules[SERIAL] = {"charge": charge, "discharge": discharge}
     if periodic is not None:
         # The cache always holds the normalised resource, exactly as a real read
         # leaves it: gridChargeCycle/ctrDisCycle are write-only and stripped.

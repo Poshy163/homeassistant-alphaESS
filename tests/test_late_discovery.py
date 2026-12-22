@@ -30,7 +30,7 @@ async def test_income_waits_for_each_inverter_summary(native_registry, make_coor
     mock_api.getOneDayPowerBySn.return_value = [{"cbat": 25}]
     mock_api.getSumDataForCustomer.side_effect = [
         {"moneyType": "EUR", "totalIncome": 12, "todayIncome": 0},
-        {"moneyType": second_currency, "totalIncome": 8, "todayIncome": 1} if second_currency else None,
+        {"moneyType": second_currency, "totalIncome": 8, "todayIncome": 1},
     ]
     co.enable_staged_startup()
     co.set_prefetched_ess_list([
@@ -47,7 +47,7 @@ async def test_income_waits_for_each_inverter_summary(native_registry, make_coor
     assert {entity._serial for entity in added.entities if entity._key == N.CurrencyCode} == set(co.data)
 
     for serial, currency, subentry_id in ((SERIAL, "EUR", "inverter"), (OTHER_SERIAL, second_currency, "other")):
-        # Completion also releases entities if the summary endpoint failed.
+        # A valid summary without a currency uses the HA fallback.
         with (
             patch.object(discovery, "async_migrate_charger_devices") as migrate,
             patch.object(button, "build_inverter_device_info") as build_buttons,
@@ -66,7 +66,7 @@ async def test_income_waits_for_each_inverter_summary(native_registry, make_coor
         for entity in batch:
             assert entity._serial == serial
             assert entity.native_unit_of_measurement == (currency or "AUD")
-            assert entity.available is bool(currency)
+            assert entity.available
 
     # Rediscovering an unrelated capability must not add the same entities again.
     co.data[SERIAL][N.softwareVersion] = "1"
@@ -78,6 +78,36 @@ async def test_income_waits_for_each_inverter_summary(native_registry, make_coor
         (e.unique_id, e.entity_id) for e in normal.entities
     )
     assert len({e.unique_id for e in added.entities}) == len(added.entities)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), None, {}])
+async def test_failed_summary_retries_before_registering_income(native_registry, make_coordinator, mock_api, failure):
+    """An inconclusive initial response must not fix a foreign site's unit to AUD."""
+    hass, entries = native_registry
+    entry = _entry("account", [_inverter()])
+    entries[entry.entry_id] = entry
+    coordinator = make_coordinator(entry=entry)
+    coordinator.hass.config.currency = hass.config.currency = "AUD"
+    entry.runtime_data = coordinator
+    mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
+    mock_api.getLastPowerData.return_value = {"soc": 50}
+    mock_api.getSumDataForCustomer.side_effect = [failure, {"moneyType": "EUR", "totalIncome": 123}]
+    coordinator.enable_staged_startup()
+    await coordinator.async_refresh()
+    async_watch_topology(hass, entry)
+    added = FakeAddEntities()
+    await sensor.async_setup_entry(hass, entry, added)
+    await coordinator.async_complete_startup()
+    assert coordinator.defers_currency(SERIAL)
+    assert not any(entity._key in {N.Income, N.TodayIncome} for entity in added.entities)
+
+    await coordinator.async_refresh()
+    coordinator.async_update_listeners()
+    income, = [entity for entity in added.entities if entity._key == N.Income]
+    assert income.available and income.native_value == 123
+    assert income.native_unit_of_measurement == "EUR"
+    assert sum(entity._key == N.TodayIncome for entity in added.entities) == 1
     await hass.async_block_till_done()
 
 
@@ -114,6 +144,7 @@ async def test_multiple_chargers_discovered_after_first_refresh(native_registry,
     entries[entry.entry_id] = entry
     co = make_coordinator(entry=entry)
     co.data = {SERIAL: {"Model": "SMILE5-INV"}}
+    co._record_connectivity(SERIAL, True)
     entry.runtime_data = co
     _register(hass, entry, "inverter", build_inverter_device_info(SERIAL, co.data[SERIAL]))
     co.async_add_listener = MagicMock()

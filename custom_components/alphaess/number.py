@@ -17,7 +17,7 @@ from .const import (
 )
 from .coordinator import AlphaESSDataUpdateCoordinator, describe_api_error
 from .device import build_inverter_device_info
-from .discovery import discovery_platform
+from .discovery import discovery_platform, household_on_inverter
 from .entity import configure_entity_identity
 from .enums import AlphaESSNames
 from .sensorlist import DISCHARGE_AND_CHARGE_NUMBERS, EV_CHARGER_NUMBERS
@@ -91,9 +91,12 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
                         )
                     )
 
-            # The charger's numbers live on its child device beneath this inverter
-            if (ev_device_info := coordinator.charger_device_info.get(serial)) is not None:
-                ev_charger = data[AlphaESSNames.evchargersn]
+            # The limit belongs to the household, even if the primary is gone.
+            ev_device_info = coordinator.charger_device_info.get(serial)
+            if household_on_inverter(coordinator, serial):
+                ev_device_info = inverter_device_info
+            if ev_device_info is not None:
+                ev_charger = data.get(AlphaESSNames.evchargersn) or coordinator.primary_chargers.get(serial)
                 for description in EV_CHARGER_NUMBERS:
                     number_entities.append(
                         AlphaEVNumber(
@@ -362,7 +365,8 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
             return False
         return (
             self._coordinator.inverter_cloud_available(self._serial)
-            and serial_data.get(AlphaESSNames.evchargersn) == self._ev_serial
+            and self._coordinator.has_ev_chargers(self._serial)
+            and serial_data.get(AlphaESSNames.evchargersn) in (None, self._ev_serial)
         )
 
     @property

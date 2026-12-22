@@ -16,6 +16,7 @@ from .test_coordinator_polling import (
     _configure_success_api,
     _periodic_schedule,
 )
+from .test_periodic_schedule import _legacy_charge, _legacy_discharge
 from .test_staged_polling import CLOUD, POWER_TIME, STALE, _entry
 
 
@@ -113,7 +114,7 @@ async def test_inaccessible_sibling_does_not_clear_primary(make_coordinator, moc
     assert not co.inverter_cloud_available(SERIAL2)
     assert co._inverter_error_count[SERIAL2] == 1
     assert co.data[SERIAL2][N.LastFullPoll] == "never"
-    assert not co.defers_currency(SERIAL2)
+    assert co.defers_currency(SERIAL2)
     assert co.data[SERIAL][N.BatterySOC] == 50
 
 
@@ -231,6 +232,8 @@ async def test_power_first_preserves_chargers_and_weekly_schedule(make_coordinat
         mock_api.getTimeChargeBySn.return_value = schedule
     else:
         mock_api.getTimeChargeBySn.side_effect = _api_error(6017)
+        mock_api.getChargeConfigInfo.return_value = _legacy_charge()
+        mock_api.getDisChargeConfigInfo.return_value = _legacy_discharge()
         mock_api.getEvChargerCurrentsBySn.return_value = {"currentsetting": 32}
     entry = _entry(model)
     entry.subentries["one"].data[CONF_CONTROL_PROFILE] = PROFILE_PRICE_BASED

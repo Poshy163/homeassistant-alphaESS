@@ -25,6 +25,7 @@ PARALLEL_UPDATES = 1
 
 ATTR_LAST_CONFIRMED_STATE = "last_confirmed_state"
 ATTR_CONFIRMED_SCHEDULE_STORE = "confirmed_schedule_store"
+ATTR_RESERVE_VETO = "reserve_veto"
 
 
 @discovery_platform
@@ -132,6 +133,8 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
             })
         attributes = self.extra_state_attributes
         if ATTR_CONFIRMED_SCHEDULE_STORE not in attributes:
+            if self._coordinator.reserve_veto_active(self._serial):
+                return RestoredExtraData({ATTR_RESERVE_VETO: True})
             return None
         return RestoredExtraData(attributes)
 
@@ -150,12 +153,16 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
             attributes = getattr(last_state, "attributes", {}) or {}
         # Earlier versions saved an identical state for both schedule stores.
         # Its source cannot be reconstructed when restoring after an upgrade.
+        if attributes.get(ATTR_RESERVE_VETO) is True:
+            self._coordinator.remember_reserve_veto(self._serial)
         if attributes.get(ATTR_CONFIRMED_SCHEDULE_STORE) != "periodic":
             return
         restored = attributes.get(ATTR_LAST_CONFIRMED_STATE)
         if restored not in ("on", "off"):
             return
         self._pending_restore = int(restored == "on")
+        if self._pending_restore:
+            self._coordinator.remember_reserve_veto(self._serial)
         self._restore_periodic_flag()
 
     @callback

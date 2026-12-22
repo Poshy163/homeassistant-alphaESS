@@ -1,10 +1,13 @@
 """Exercise per-inverter legacy scheduling from full polls through HA writes."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import call
 
+import aiohttp
 import pytest
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 
 from custom_components.alphaess.const import (
     CONF_CONTROL_PROFILE,
@@ -62,11 +65,87 @@ def _assert_no_schedule_posts(api):
     api.setTimeChargeBySn.assert_not_awaited()
 
 
-async def test_removed_subentry_is_read_only_until_reload(system, mock_api):
+@pytest.mark.parametrize("reload", [True, False])
+async def test_removed_subentry_stays_read_only_after_reload(system, mock_api, make_coordinator, reload):
     del system.entry.subentries[SERIAL]
+    if reload:
+        system = make_coordinator(entry=system.entry)
+        system.entry.runtime_data = system
+    await system._async_update_data()
     assert system.control_profile(SERIAL) is None
+    assert not system.schedule_writes_allowed(SERIAL)
     with pytest.raises(ScheduleWriteError):
         await system.async_write_charge_config(SERIAL, grid_charge=1)
+    _assert_no_schedule_posts(mock_api)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("change", ["removed", "offline", "unloaded", "replaced", "serial_changed"])
+async def test_battery_write_rechecks_target_at_dispatch(system, mock_api, retry, change):
+    await system._async_update_data()
+
+    def invalidate(*args, **kwargs):
+        if change == "removed":
+            system._prune_unbound_systems(set())
+        elif change == "offline":
+            system._cloud_by_serial.pop(SERIAL)
+        elif change == "unloaded":
+            system.entry.state = ConfigEntryState.NOT_LOADED
+        elif change == "replaced":
+            system.entry.runtime_data = None
+        else:
+            system.entry.subentries[SERIAL].data[CONF_SERIAL_NUMBER] = SECOND_SERIAL
+        if retry:
+            raise _api_error(6053)
+        return _legacy_discharge()
+
+    command = mock_api.updateChargeConfigInfo
+    (command if retry else mock_api.getDisChargeConfigInfo).side_effect = invalidate
+    with pytest.raises(ScheduleWriteError, match="inverter"):
+        await system.async_write_charge_config(SERIAL, bat_high_cap=80)
+    assert command.await_count == int(retry)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("current", [False, True])
+async def test_ev_target_checked_after_wait_and_on_retry(system, mock_api, current, retry):
+    await system._async_update_data()
+    system.data[SERIAL][AlphaESSNames.evchargersn] = "EV123"
+    command = mock_api.setEvChargerCurrentsBySn if current else mock_api.remoteControlEvCharger
+
+    def remove(**kwargs):
+        system.data[SERIAL].pop(AlphaESSNames.evchargersn)
+        if retry:
+            raise _api_error(6053)
+
+    command.side_effect = remove
+    async with system._api_request_lock:
+        task = asyncio.create_task(
+            system.set_ev_charger_current(SERIAL, 16) if current else system.control_ev(SERIAL, "EV123", 1)
+        )
+        await asyncio.sleep(0)
+        if not retry:
+            remove()
+    with pytest.raises(ScheduleConflictError, match="EV charger"):
+        await task
+    assert command.await_count == int(retry)
+
+
+@pytest.mark.parametrize("auth_error", [
+    _api_error(6007),
+    aiohttp.ClientResponseError(request_info=SimpleNamespace(real_url="https://example.invalid"), history=(), status=401),
+])
+async def test_auth_failure_immediately_blocks_both_control_types(system, mock_api, auth_error):
+    await system._async_update_data()
+    system.data[SERIAL][AlphaESSNames.evchargersn] = "EV123"
+    mock_api.getESSList.side_effect = [_api_error(6053), auth_error]
+    with pytest.raises(ConfigEntryAuthFailed):
+        await system._read(mock_api.getESSList)
+    with pytest.raises(ScheduleWriteError):
+        await system.control_ev(SERIAL, "EV123", 0)
+    with pytest.raises(ScheduleWriteError):
+        await system.async_write_charge_config(SERIAL, bat_high_cap=80)
+    mock_api.remoteControlEvCharger.assert_not_awaited()
     _assert_no_schedule_posts(mock_api)
 
 
@@ -177,13 +256,17 @@ async def test_read_only_profile_preserves_monitoring_and_protects_battery_setti
     None, {"gridCharge": 1}, {**_legacy_charge(), "batHighCap": None},
     {**_legacy_charge(), "timeChaf1": "invalid"}, {**_legacy_charge(), "gridCharge": 2},
 ])
-async def test_incomplete_legacy_poll_disables_controls_after_a_good_read(system, mock_api, incomplete):
+@pytest.mark.parametrize("denied", [False, True])
+async def test_incomplete_legacy_poll_disables_controls_after_a_good_read(system, mock_api, incomplete, denied):
+    if denied:
+        mock_api.getTimeChargeBySn.side_effect = _api_error(6017)
     await system._async_update_data()
     assert _time_control(system, SERIAL).available
 
     mock_api.getChargeConfigInfo.return_value = incomplete
     await system._async_update_data()
     assert not _time_control(system, SERIAL).available
+    assert not system.can_reset_schedule(SERIAL)
     assert "charge_timeChaf1" not in system.data[SERIAL]
     assert "discharge_timeDisf1" not in system.data[SERIAL]
     assert system.schedule_diagnostics(SERIAL)["legacy_snapshot"] is None
@@ -194,6 +277,25 @@ async def test_incomplete_legacy_poll_disables_controls_after_a_good_read(system
     mock_api.getChargeConfigInfo.return_value = _legacy_charge()
     await system._async_update_data()
     assert _time_control(system, SERIAL).available
+
+
+async def test_established_6017_validates_untouched_fields_before_replacement(system, mock_api):
+    mock_api.getTimeChargeBySn.side_effect = _api_error(6017)
+    await system._async_update_data()
+    mock_api.reset_mock()
+    mock_api.getChargeConfigInfo.return_value = {**_legacy_charge(), "timeChaf2": "29:17"}
+    with pytest.raises(ScheduleWriteError, match="timeChaf2"):
+        await system.async_write_charge_config(SERIAL, bat_high_cap=80)
+    mock_api.getDisChargeConfigInfo.assert_not_awaited()
+    _assert_no_schedule_posts(mock_api)
+    assert not system.can_reset_schedule(SERIAL)
+
+    # Recover only after confirming both sides. The POST still changes charge alone.
+    mock_api.getChargeConfigInfo.return_value = _legacy_charge()
+    await system.async_write_charge_config(SERIAL, bat_high_cap=80)
+    mock_api.getDisChargeConfigInfo.assert_awaited_once_with(SERIAL)
+    mock_api.updateChargeConfigInfo.assert_awaited_once_with(sysSn=SERIAL, **_legacy_charge(limit=80))
+    mock_api.updateDisChargeConfigInfo.assert_not_awaited()
 
 
 @pytest.mark.parametrize("reply", [{"batUseCap": 10}, OSError("timed out")])
@@ -236,10 +338,15 @@ async def test_immediate_charge_update_requires_review_when_store_changes(system
     mock_api.updateDisChargeConfigInfo.assert_not_awaited()
 
 
-async def test_immediate_charge_cannot_move_from_periodic_to_legacy(system, mock_api):
-    mock_api.getTimeChargeBySn.return_value = _daily_schedule()
+@pytest.mark.parametrize("initial, reply", [
+    (_daily_schedule(), EMPTY_PERIODIC),
+    (_daily_schedule(), _api_error(6017)),
+    (EMPTY_PERIODIC, _api_error(6017)),
+])
+async def test_immediate_charge_cannot_move_between_schedule_modes(system, mock_api, initial, reply):
+    mock_api.getTimeChargeBySn.return_value = initial
     await system._async_update_data()
-    mock_api.getTimeChargeBySn.return_value = EMPTY_PERIODIC
+    mock_api.getTimeChargeBySn.side_effect = [reply]
     with pytest.raises(ScheduleConflictError):
         await system.async_write_charge_config(SERIAL, bat_high_cap=80)
     _assert_no_schedule_posts(mock_api)
@@ -268,4 +375,29 @@ async def test_periodic_draft_cannot_move_into_legacy_store(system, mock_api):
 
     with pytest.raises(ScheduleWriteError):
         await system.async_apply_schedule_draft(SERIAL)
+    _assert_no_schedule_posts(mock_api)
+
+
+@pytest.mark.parametrize("from_periodic", [True, False])
+async def test_unrelated_immediate_command_cannot_move_draft_between_stores(system, mock_api, from_periodic):
+    """An intervening service must not make a draft valid on another store."""
+    periodic = _daily_schedule()
+    mock_api.getTimeChargeBySn.return_value = periodic if from_periodic else EMPTY_PERIODIC
+    await system._async_update_data()
+    system.stage_schedule_change(SERIAL, charge={"timeChaf1": "02:00"})
+
+    mock_api.getTimeChargeBySn.return_value = EMPTY_PERIODIC if from_periodic else periodic
+    await system._async_update_data()
+    if not from_periodic:
+        system.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
+    await system.async_write_discharge_config(SERIAL, bat_use_cap=25)
+    if from_periodic:
+        mock_api.getDisChargeConfigInfo.return_value = _legacy_discharge(limit=25)
+    else:
+        periodic["dischargeTimeList"][0]["chargeLimit"] = 25
+    mock_api.reset_mock()
+
+    with pytest.raises(ScheduleConflictError):
+        await system.async_apply_schedule_draft(SERIAL)
+    assert system.has_schedule_draft(SERIAL)
     _assert_no_schedule_posts(mock_api)

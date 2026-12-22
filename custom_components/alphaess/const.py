@@ -42,9 +42,9 @@ MIN_API_CALL_INTERVAL_SECONDS = 10
 # network time toward the one-second interval for distinct poll reads
 # only, retaining a quiet period even after a slow response.
 FAST_API_CALL_INTERVAL_SECONDS = 1
-MIN_POLL_READ_GAP_SECONDS = 0.5
+MIN_POLL_READ_GAP_SECONDS = 0.25
 # Only the first live power read following timed setup discovery may
-# shorten these two limits. Regular reads and controls keep their pace.
+# shorten the start-to-start interval. Controls retain the full wait.
 STARTUP_READ_INTERVAL_SECONDS = 0.6
 STARTUP_READ_GAP_SECONDS = 0.25
 

@@ -60,7 +60,9 @@ def _with_clock(coordinator, monkeypatch):
 
 @pytest.fixture
 def paced(make_coordinator, monkeypatch):
-    return _with_clock(make_coordinator(), monkeypatch)
+    coordinator = make_coordinator()
+    coordinator.data = {SERIAL: {N.evchargersn: "EV123"}}
+    return _with_clock(coordinator, monkeypatch)
 
 
 def _staged(make_coordinator, monkeypatch, *, latency=0.25, idle=0, model="SMILE5-INV"):
@@ -75,9 +77,9 @@ def _staged(make_coordinator, monkeypatch, *, latency=0.25, idle=0, model="SMILE
 
 @pytest.mark.parametrize(
     ("latency", "idle", "wait"),
-    [(0.125, 0, 0.475), (0.25, 0.125, 0.225), (0.75, 0, 0.25), (1.0, 0.125, 0.125), (0.5, 0.5, 0)],
+    [(0.125, 0, 0.475), (0.25, 0.125, 0.225), (0.625, 0, 0.25), (0.75, 0, 0.25), (1.0, 0.125, 0.125), (0.5, 0.5, 0)],
 )
-async def test_staged_power_gets_one_shorter_gap_then_totals_resume_normal_pacing(
+async def test_only_first_staged_power_can_use_a_shorter_start_interval(
     make_coordinator, monkeypatch, mock_api, latency, idle, wait,
 ):
     coordinator, clock = _staged(make_coordinator, monkeypatch, latency=latency, idle=idle)
@@ -97,11 +99,12 @@ async def test_staged_power_gets_one_shorter_gap_then_totals_resume_normal_pacin
         "discovery_seconds": latency,
         "gap_seconds": first - latency,
         "start_interval_seconds": first,
-        "wait_saved_seconds": max(1.0, latency + 0.5, latency + idle) - first,
+        # Both paths now have the same 250 ms post-response floor.
+        "wait_saved_seconds": max(0, 1.0 - first),
     })
 
     await coordinator.async_refresh()
-    assert clock.starts == pytest.approx([first, first + 1, first + 2.25])
+    assert clock.starts == pytest.approx([first, first + 1, first + 2])
     assert coordinator.data[SERIAL][N.SolarProduction] == 2
     assert coordinator.api_diagnostics()["startup_power_timing"] == timing
     mock_api.getLastPowerData.assert_awaited_once_with(SERIAL)
@@ -215,7 +218,16 @@ async def test_staged_history_only_model_keeps_normal_read_intervals(make_coordi
 
 @pytest.mark.parametrize(
     ("latency", "idle", "wait"),
-    [(0, 0, 1), (0.2, 0, 0.8), (1.4, 0, 0.5), (0.25, 0.5, 0.25), (0.75, 1, 0)],
+    [
+        (0, 0, 1),
+        (0.2, 0, 0.8),
+        (0.625, 0, 0.375),
+        (0.75, 0, 0.25),  # The start interval and post-response floor coincide.
+        (0.875, 0.125, 0.125),
+        (1.4, 0, 0.25),
+        (0.25, 0.5, 0.25),
+        (0.75, 1, 0),
+    ],
 )
 async def test_distinct_reads_credit_network_and_idle_time(paced, mock_api, latency, idle, wait):
     coordinator, clock = paced
@@ -256,7 +268,7 @@ async def test_network_time_excludes_the_previous_request_wait(paced, mock_api, 
 
 @pytest.mark.parametrize(
     ("latency", "timed", "first_power"),
-    [(0.25, True, 1.0), (1.5, True, 2.0), (0.25, False, 1.375)],
+    [(0.25, True, 1.0), (1.5, True, 1.75), (0.25, False, 1.375)],
 )
 async def test_prefetched_discovery_paces_first_power(paced, mock_api, latency, timed, first_power):
     coordinator, clock = paced
@@ -284,7 +296,7 @@ async def test_queued_reads_are_serial_and_repeated_endpoint_waits_across_serial
         coordinator._read(mock_api.getLastPowerData, SERIAL),
         coordinator._read(second, SERIAL2),
     )
-    assert clock.starts == [0, 2.5 if repeat else 2.0]
+    assert clock.starts == [0, 2.5 if repeat else 1.75]
 
 
 @pytest.mark.parametrize("operation", ["verification", "write", "direct_read"])

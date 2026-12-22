@@ -35,6 +35,7 @@ def account(make_coordinator):
     })
     coordinator = make_coordinator(entry=entry)
     entry.runtime_data = coordinator
+    coordinator._record_connectivity(SERIAL, True)
     coordinator.data[SERIAL] = {
         "Model": "SMILE5-INV", N.BatteryIO: 0, N.GridIOTotal: 0,
         N.evchargersn: EV, N.evchargerstatusraw: 3,

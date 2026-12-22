@@ -7,6 +7,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 
 from custom_components.alphaess.device import build_inverter_device_info
 from custom_components.alphaess.diagnostics import async_get_config_entry_diagnostics
+from custom_components.alphaess.energy import ENERGY_CYCLES
 from custom_components.alphaess.enums import AlphaESSNames
 
 from .conftest import FakeEntry
@@ -114,8 +115,6 @@ class TestInverterDeviceInfo:
             model=None,
             serial_number=SERIAL,
             name=f"Alpha ESS Energy Statistics : {SERIAL.upper()}",
-            sw_version=None,
-            hw_version=None,
             configuration_url="http://192.168.1.5",
         )
 
@@ -134,7 +133,7 @@ class TestDiagnostics:
             }
         }
         entry = FakeEntry(
-            data={"AppID": "app-id", "AppSecret": "app-secret"},
+            data={"AppID": "app-id", "AppSecret": "app-secret", ENERGY_CYCLES: {"AL_SERIAL": {"day": "2026-12-16"}}},
             options={"scan_interval_seconds": 60},
         )
         entry.runtime_data = coordinator
@@ -143,6 +142,7 @@ class TestDiagnostics:
 
         assert result["entry"]["data"]["AppID"] == "**REDACTED**"
         assert result["entry"]["data"]["AppSecret"] == "**REDACTED**"
+        assert result["entry"]["data"][ENERGY_CYCLES] == "**REDACTED**"
         inverter = result["data"]["inverter_1"]
         assert inverter[AlphaESSNames.registerKey] == "**REDACTED**"
         assert inverter[AlphaESSNames.password] == "**REDACTED**"
