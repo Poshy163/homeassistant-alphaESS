@@ -286,6 +286,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
         del deadlines[entry.entry_id]
 
     # Distinguish a transport outage from an authoritative, empty account.
+    discovery_error: Exception | None = None
     try:
         discovery_started = monotonic()
         ess_list = await client.getESSList()
@@ -302,18 +303,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
             deadlines[entry.entry_id] = monotonic() + MIN_API_CALL_INTERVAL_SECONDS
             raise ConfigEntryNotReady("AlphaESS rate limit", retry_after=MIN_API_CALL_INTERVAL_SECONDS) from err
         raise ConfigEntryNotReady(f"AlphaESS cloud API refused the request: {err}") from err
-    except aiohttp.ClientResponseError as err:
-        if err.status == 401:
+    except (aiohttp.ClientError, TimeoutError) as err:
+        status = getattr(err, "status", None)
+        if status == 401:
             raise ConfigEntryAuthFailed("AlphaESS credentials rejected") from err
-        if err.status == 429:
+        if status == 429:
             delay = max(MIN_API_CALL_INTERVAL_SECONDS, AlphaESSRateLimited(err).retry_after)
             deadlines[entry.entry_id] = monotonic() + delay
             raise ConfigEntryNotReady("AlphaESS HTTP 429 rate limit", retry_after=delay) from None
-        raise ConfigEntryNotReady(f"AlphaESS cloud API not reachable: {err}") from err
-    except (aiohttp.ClientError, TimeoutError) as err:
+        # A gateway's 502, 503 or 504 is an outage too: still load the local loggers (#299).
         if not any(ip_address_map.values()):
             raise ConfigEntryNotReady(f"AlphaESS cloud API not reachable: {err}") from err
-        ess_list = None
+        ess_list, discovery_error = None, err
 
     # If no subentries exist (e.g. after migration from v1), auto-create them
     if not _has_inverter_subentries(entry) and ess_list:
@@ -404,7 +405,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
     )
     # Reuse discovery for the first refresh. Repeating getESSList immediately
     # can trigger AlphaESS 6053 and leave setup with no entities.
-    _coordinator.enable_staged_startup(discovery_failed=ess_list is None)
+    _coordinator.enable_staged_startup(discovery_error=discovery_error)
     restore_charger_order(hass, entry, _coordinator)
     if ess_list is not None:
         _coordinator.set_prefetched_ess_list(

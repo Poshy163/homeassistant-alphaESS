@@ -66,6 +66,27 @@ async def test_retry_does_not_require_round_robin_and_backoff_ticks_to_coincide(
 
 
 @pytest.mark.parametrize("alt", [False, True])
+@pytest.mark.parametrize("list_refused", [False, True])
+async def test_outage_ends_at_the_first_poll_that_works(make_coordinator, mock_api, alt, list_refused):
+    """Backing off is for one faulty system. With none answering it only prolongs the gap (#299)."""
+    _configure_success_api(mock_api)
+    co = make_coordinator(alt=alt)
+    await co._async_update_data()
+    methods = [mock_api.getLastPowerData, mock_api.getOneDateEnergyBySn, mock_api.getSumDataForCustomer]
+    if list_refused:
+        methods.append(mock_api.getESSList)
+    for method in methods:
+        method.side_effect = _api_error(6026)
+    for _ in range(4):
+        await co._async_update_data()
+        assert not co.inverter_cloud_available(SERIAL)
+    for method in methods:
+        method.side_effect = None
+    await co._async_update_data()
+    assert co.inverter_cloud_available(SERIAL)
+
+
+@pytest.mark.parametrize("alt", [False, True])
 async def test_slow_account_publishes_fresh_power_without_repeating_startup_reads(
     make_coordinator, mock_api, monkeypatch, alt,
 ):

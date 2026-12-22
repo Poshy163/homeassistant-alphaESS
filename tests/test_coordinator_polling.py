@@ -426,6 +426,27 @@ class TestESSListHandling:
         assert coordinator.cloud_available is False
         mock_api.getSumDataForCustomer.assert_not_awaited()
 
+    @pytest.mark.parametrize("alt", (False, True))
+    @pytest.mark.parametrize("refusal", [None, _api_error(6026)])
+    async def test_refused_list_keeps_polling_known_systems(self, make_coordinator, mock_api, alt, refusal):
+        """A busy list endpoint must not take every working inverter offline."""
+        coordinator = make_coordinator(alt=alt)
+        _configure_success_api(mock_api)
+        mock_api.getESSList.return_value[0]["emsStatus"] = "Normal"
+        first = await coordinator._async_update_data()
+        assert first[SERIAL][AlphaESSNames.EmsStatus] == "Normal"
+
+        coordinator._last_full_poll = None
+        mock_api.getESSList.side_effect = [refusal]
+        mock_api.getLastPowerData.return_value = {"soc": 61}
+        data = await coordinator._async_update_data()
+
+        assert coordinator.inverter_cloud_available(SERIAL)
+        assert data[SERIAL][AlphaESSNames.BatterySOC] == 61
+        assert data[SERIAL]["Model"] == "SMILE5-INV"
+        # Fields that only the list supplies are cleared, never repeated as current.
+        assert data[SERIAL][AlphaESSNames.EmsStatus] is None
+
     async def test_prefetched_discovery_is_consumed_without_duplicate_read(
         self, make_coordinator, mock_api
     ):

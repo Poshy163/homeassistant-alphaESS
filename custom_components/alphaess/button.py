@@ -394,7 +394,7 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                                                          title=f"{self._serial} Reset")
             else:
                 # Reset button is throttled - show the wait and fail the press
-                last_update = last_charge_update.get(self._serial) or last_discharge_update.get(self._serial)
+                last_update = max(d.get(self._serial) or 0 for d in (last_charge_update, last_discharge_update))
                 wait_message = "Please wait before resetting again."
                 if last_update:
                     remaining = rate_limit - (now - last_update)

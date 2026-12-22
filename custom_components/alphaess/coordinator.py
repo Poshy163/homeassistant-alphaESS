@@ -555,7 +555,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         # in this queue until its energy and summary reads have been attempted.
         self._startup_readings: list[dict[str, Any]] = []
         self._startup_task: asyncio.Task | None = None
-        self._discovery_failed = False
+        self._discovery_error: Exception | None = None
         self._last_power_update: dict[str, datetime] = {}
         self._power_sweep_offset = 0
         self._last_full_by_serial: dict[str, str] = {}
@@ -2863,10 +2863,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             )
             raise error_type(f"{outcome} for {serial}: {error}") from error
 
-    def enable_staged_startup(self, *, discovery_failed: bool = False) -> None:
+    def enable_staged_startup(self, *, discovery_error: Exception | None = None) -> None:
         """Publish live telemetry before gathering settings and accessories."""
         self.startup_pending = True
-        self._discovery_failed = discovery_failed
+        self._discovery_error = discovery_error
 
     async def async_complete_startup(self) -> None:
         """Finish setup through Core's refresh lock, failure handling and listeners.
@@ -2906,7 +2906,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self._retry_poll_tick.pop(serial, None)
         else:
             self._power_fresh[serial] = False
-            if self._inverter_error_count[serial] >= self._ERROR_BACKOFF_THRESHOLD:
+            # With no system answering it is an outage: stay ready for the first poll that works.
+            others_answer = any(self._cloud_by_serial.values())
+            if others_answer and self._inverter_error_count[serial] >= self._ERROR_BACKOFF_THRESHOLD:
                 # Round-robin selection may never coincide with a global nth tick.
                 self._retry_poll_tick[serial] = self._poll_tick_count + self._ERROR_BACKOFF_CYCLES
 
@@ -3036,9 +3038,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         try:
             if self._auth_failed:
                 raise ConfigEntryAuthFailed("AlphaESS credentials rejected")
-            if self._discovery_failed:
-                self._discovery_failed = False
-                raise ConnectionError("AlphaESS discovery failed during setup")
+            if error := self._discovery_error:
+                self._discovery_error = None
+                raise error
             if completing:
                 if self._startup_readings:
                     # Publish each sibling's live sample before its totals, too.
@@ -3057,6 +3059,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 return await self._async_poll_fast()
             else:
                 units = await self._async_get_ess_list()
+                if units is None and self.data:
+                    # Refused, e.g. 6026 "network is busy". That is not an unbind: keep polling known systems.
+                    units = [{"sysSn": serial, "minv": data.get("Model")} for serial, data in self.data.items()]
                 if units is not None and (
                     not isinstance(units, list) or any(not isinstance(unit, dict) for unit in units)
                 ):

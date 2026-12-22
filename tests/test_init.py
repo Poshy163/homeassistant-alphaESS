@@ -700,7 +700,7 @@ class TestAsyncSetupEntry:
         coordinator = entry.runtime_data
         config = init_mod.AlphaESSDataUpdateCoordinator.call_args.kwargs
         assert config["ip_address_map"] == {SERIAL: "192.168.1.9"}
-        coordinator.enable_staged_startup.assert_called_once_with(discovery_failed=False)
+        coordinator.enable_staged_startup.assert_called_once_with(discovery_error=None)
         coordinator.set_prefetched_ess_list.assert_called_once_with(
             discovered, started_at=10.0, completed_at=10.36,
         )
@@ -720,15 +720,17 @@ class TestAsyncSetupEntry:
         assert config["assume_schedule_flags_enabled"] is False
         assert all("options" not in call.kwargs for call in mock_hass.config_entries.async_update_entry.call_args_list)
 
-    async def test_local_logger_fallback_requires_a_transport_failure(self, setup_env):
+    @pytest.mark.parametrize("failure", [TimeoutError(), _response_error(502), _response_error(504)])
+    async def test_local_logger_fallback_requires_a_transport_failure(self, setup_env, failure):
+        """A gateway error must load the logger just as a timeout does (#299)."""
         hass, api = setup_env
         sub = _inverter_subentry(ip="192.0.2.1")
         entry = FakeEntry(subentries={sub.subentry_id: sub})
-        api.getESSList.side_effect = [None, TimeoutError()]
+        api.getESSList.side_effect = [None, failure]
         with pytest.raises(ConfigEntryNotReady):
             await async_setup_entry(hass, entry)
         await async_setup_entry(hass, entry)
-        entry.runtime_data.enable_staged_startup.assert_called_once_with(discovery_failed=True)
+        entry.runtime_data.enable_staged_startup.assert_called_once_with(discovery_error=failure)
         entry.runtime_data.set_prefetched_ess_list.assert_not_called()
 
     async def test_real_coordinator_defers_charger_discovery_until_after_setup(self, setup_env, monkeypatch):

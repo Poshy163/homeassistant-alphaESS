@@ -550,6 +550,18 @@ class TestButtonPress:
         coordinator.reset_config.assert_not_awaited()
         assert "Please wait" in mock_hass.services.async_call.await_args.args[2]["message"]
 
+    async def test_reset_reports_the_timer_that_is_blocking_it(self, make_coordinator, mock_hass):
+        """An older charge must not shorten the wait, or make it negative."""
+        coordinator = make_coordinator()
+        _seed_periodic_schedule(coordinator)
+        now = time_mod.monotonic()
+        coordinator.last_charge_update[SERIAL] = now - 40
+        coordinator.last_discharge_update[SERIAL] = now
+        button = self._make_battery_button(coordinator, mock_hass, AlphaESSNames.ButtonRechargeConfig)
+
+        with pytest.raises(HomeAssistantError, match=r"Please wait 0 minutes and (29|30) seconds"):
+            await button.async_press()
+
     async def test_discharge_rate_limited(self, make_coordinator, mock_hass, mock_api):
         coordinator = make_coordinator()
         _seed_periodic_schedule(coordinator)

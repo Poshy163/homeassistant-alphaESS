@@ -1101,12 +1101,16 @@ class TestUpstreamPollingEdges:
         self, make_coordinator, alt
     ):
         coordinator = make_coordinator(alt=alt)
-        coordinator.data = {SERIAL: {"sentinel": True}}
+        coordinator.data = {SERIAL: {"Model": "SMILE5-INV", "sentinel": True}}
+        coordinator.number_settings[SERIAL] = {"batHighCap": 80}
         coordinator._async_get_ess_list = AsyncMock(return_value=None)
 
         data = await coordinator._async_update_data()
 
-        assert data[SERIAL]["sentinel"] is True
+        # Polled again rather than dropped, or republished with its old readings.
+        assert data[SERIAL]["Model"] == "SMILE5-INV" and "sentinel" not in data[SERIAL]
+        assert coordinator.number_settings[SERIAL] == {"batHighCap": 80}
+        assert not coordinator.inverter_cloud_available(SERIAL)
         coordinator._async_get_ess_list.assert_awaited_once_with()
 
     @pytest.mark.parametrize("alt", (False, True), ids=("normal", "alt"))

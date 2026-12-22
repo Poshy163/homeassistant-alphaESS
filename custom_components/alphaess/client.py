@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import time
+from contextlib import asynccontextmanager
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -23,6 +24,21 @@ SECRET_FIELDS = frozenset({
     "verificationCode", "verification_code", "key", "apn", "username", "password",
     "wifiPassword", "wifipassword", "wifipwd", "token", "access_token", "refresh_token",
 })
+
+
+@asynccontextmanager
+async def _cloud_request():
+    """Bound a request, and report a silent timeout or unreadable reply as a failed request."""
+    try:
+        async with asyncio.timeout(CLOUD_TIMEOUT):
+            yield
+    except aiohttp.ClientError:
+        raise  # Certificate errors are also ValueErrors.
+    except TimeoutError:
+        raise TimeoutError(f"no reply within {CLOUD_TIMEOUT}s") from None
+    except (AttributeError, KeyError, ValueError) as err:
+        # The library does not expect an empty or invalid body on an HTTP 200.
+        raise aiohttp.ClientError(f"unreadable reply ({type(err).__name__})") from err
 
 
 class AlphaESSRateLimited(aiohttp.ClientError):
@@ -50,12 +66,12 @@ class AlphaESSClient(alphaess):
 
     async def api_get(self, path: str, json: Any = None) -> Any:
         """Bound the entire request, including reading the response body."""
-        async with asyncio.timeout(CLOUD_TIMEOUT):
+        async with _cloud_request():
             return await super().api_get(path, json)
 
     async def api_post(self, path: str, json: Any) -> Any:
         """Bound writes without retrying a potentially accepted request."""
-        async with asyncio.timeout(CLOUD_TIMEOUT):
+        async with _cloud_request():
             return await super().api_post(path, json)
 
     async def _signed_request(self, endpoint: str, data: dict[str, str]) -> dict[str, Any]:
@@ -65,7 +81,7 @@ class AlphaESSClient(alphaess):
         headers = {"appId": self.appID, "timeStamp": timestamp, "sign": signature}
         get = endpoint != "bindSn"
         async with (
-            asyncio.timeout(CLOUD_TIMEOUT),
+            _cloud_request(),
             self.session.request(
                 "GET" if get else "POST",
                 f"{BASEURL}/{endpoint}",

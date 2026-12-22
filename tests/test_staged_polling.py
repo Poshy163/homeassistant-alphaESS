@@ -158,7 +158,7 @@ async def test_no_usable_cloud_or_local_source_retries_setup(make_coordinator, m
 @pytest.mark.parametrize("alt", [False, True])
 async def test_logger_only_startup_recovers_on_next_full_poll(make_coordinator, mock_api, alt):
     coordinator = make_coordinator(entry=_entry(), ip_map={SERIAL: "192.0.2.1"}, alt=alt)
-    coordinator.enable_staged_startup(discovery_failed=True)
+    coordinator.enable_staged_startup(discovery_error=TimeoutError())
     mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
     await coordinator.async_config_entry_first_refresh()
     first = coordinator.data[SERIAL]
@@ -173,6 +173,14 @@ async def test_logger_only_startup_recovers_on_next_full_poll(make_coordinator, 
     assert coordinator.data[SERIAL][N.BatterySOC] == 50
     assert coordinator.data[SERIAL][CLOUD]
     assert not coordinator.data[SERIAL][STALE]
+
+
+async def test_unreachable_logger_does_not_hide_why_the_cloud_failed(make_coordinator):
+    coordinator = make_coordinator(entry=_entry(), ip_map={SERIAL: "192.0.2.1"})
+    coordinator.enable_staged_startup(discovery_error=_response_error(504))
+    with pytest.raises(ConfigEntryNotReady) as exc:
+        await coordinator.async_config_entry_first_refresh()
+    assert "504" in str(exc.value.__cause__)
 
 
 async def test_failed_sibling_has_no_stale_power_and_can_recover(make_coordinator, mock_api):

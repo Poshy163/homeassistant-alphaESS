@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import ssl
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -53,9 +54,26 @@ async def test_cloud_transport_is_bounded_and_does_not_retry(client, method, mon
 
     monkeypatch.setattr(client_module, "CLOUD_TIMEOUT", 0)
     transport.side_effect = hang
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match="no reply within 0s"):
         await getattr(client, method)("url", {})
     assert transport.await_count == 2
+
+
+@pytest.mark.parametrize("body", [None, [], {"code": 200}, ValueError("not JSON")])
+async def test_unreadable_reply_is_an_ordinary_request_failure(client, body):
+    """The library raises a bare AttributeError or KeyError for an empty or odd HTTP 200."""
+    client.session.get.return_value = _response(None)
+    client.session.get.return_value.__aenter__.return_value.json.side_effect = [body]
+    with pytest.raises(aiohttp.ClientError, match="unreadable reply"):
+        await client.getESSList()
+
+
+async def test_certificate_error_keeps_its_own_type_and_reason(client):
+    error = aiohttp.ClientConnectorCertificateError(MagicMock(), ssl.SSLCertVerificationError("expired"))
+    client.session.get.side_effect = error
+    with pytest.raises(aiohttp.ClientConnectorCertificateError) as caught:
+        await client.getESSList()
+    assert caught.value is error
 
 
 @pytest.mark.parametrize(

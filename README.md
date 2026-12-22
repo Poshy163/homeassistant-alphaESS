@@ -104,7 +104,7 @@ Income sensors wait for the first successful summary from their own inverter. If
 
 Availability is tracked per inverter. A working system on the same account cannot make another system's missing power data look current. A failed power read can leave daily energy available. If an inverter repeatedly fails, the integration spaces out retries while continuing to poll the others. [Local diagnostics](#local-inverter-support) can still work during a cloud outage.
 
-After three consecutive failures, the integration retries that inverter at its first opportunity at least five poll ticks later. Routine polls read power near the end to keep readings fresh when AlphaESS slows an account down. If the remaining requests take longer than twice the full poll interval, the oldest readings can still become unavailable. Check **Last Successful Power Update** and **Telemetry Stale** before using power data in an automation.
+After three consecutive failures while another inverter still answers, the integration retries that inverter at its first opportunity at least five poll ticks later. If none answers, it keeps retrying on every poll. Routine polls read power near the end to keep readings fresh when AlphaESS slows an account down. If the remaining requests take longer than twice the full poll interval, the oldest readings can still become unavailable. Check **Last Successful Power Update** and **Telemetry Stale** before using power data in an automation.
 
 ## New read-only entities
 
@@ -700,8 +700,10 @@ address set, the integration also reads the dongle directly:
   device serial number.
 - The inverter device shows the dongle's software and hardware versions and
   a link to its web page.
-- During cloud outages the integration continues to read reachable dongles.
-  Cloud measurements and remote controls become unavailable.
+- During cloud outages, including at startup, the integration continues to
+  read reachable dongles. Cloud measurements and remote controls become
+  unavailable until a later poll succeeds. The dongle does not supply battery
+  or power readings.
 
 The local connection uses HTTP on your network. Only configure a trusted
 dongle address. The integration reads status and device information in
