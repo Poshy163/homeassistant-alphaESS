@@ -253,7 +253,7 @@ class TestUnentitledSystemsUseTheBackup:
             "timeChaf2": "00:00", "timeChae2": "00:00",
         }
 
-        await coordinator.update_charge("batHighCap", SERIAL, 30)
+        await coordinator.update_charge(SERIAL, 30)
 
         mock_api.updateChargeConfigInfo.assert_awaited_once()
         mock_api.getTimeChargeBySn.assert_not_awaited()
@@ -268,7 +268,7 @@ class TestUnentitledSystemsUseTheBackup:
         coordinator._periodic_write_denied.add(SERIAL)
 
         with pytest.raises(ScheduleWriteError, match="Schedule control requires"):
-            await coordinator.update_charge("batHighCap", SERIAL, 30)
+            await coordinator.update_charge(SERIAL, 30)
 
         _assert_no_schedule_api_calls(mock_api)
 

@@ -50,23 +50,28 @@ POWER_KEYS = {
     AlphaESSNames.PrealL1, AlphaESSNames.PrealL2, AlphaESSNames.PrealL3, AlphaESSNames.StateOfCharge, AlphaESSNames.pev,
 }
 
-EV_RELATED_KEYS = {
-    AlphaESSNames.evchargersn,
-    AlphaESSNames.evchargermodel,
-    AlphaESSNames.evchargerstatus,
-    AlphaESSNames.evchargerstatusraw,
-    AlphaESSNames.pev,
+EV_CONNECTOR_POWER_KEYS = {
     AlphaESSNames.ElectricVehiclePowerOne,
     AlphaESSNames.ElectricVehiclePowerTwo,
     AlphaESSNames.ElectricVehiclePowerThree,
     AlphaESSNames.ElectricVehiclePowerFour,
 }
 
-EV_CONNECTOR_POWER_KEYS = {
-    AlphaESSNames.ElectricVehiclePowerOne,
-    AlphaESSNames.ElectricVehiclePowerTwo,
-    AlphaESSNames.ElectricVehiclePowerThree,
-    AlphaESSNames.ElectricVehiclePowerFour,
+EV_RELATED_KEYS = EV_CONNECTOR_POWER_KEYS | {
+    AlphaESSNames.evchargersn,
+    AlphaESSNames.evchargermodel,
+    AlphaESSNames.evchargerstatus,
+    AlphaESSNames.evchargerstatusraw,
+    AlphaESSNames.pev,
+}
+
+# Enum sensors: code -> state, the state for any other code, and the translation key.
+_ENUM_SENSORS = {
+    AlphaESSNames.evchargerstatus: (EV_CHARGER_STATE_KEYS, "unknown", "ev_charger_status"),
+    AlphaESSNames.cloudConnectionStatus: (TCP_STATUS_KEYS, "connect_fail", "tcp_status"),
+    AlphaESSNames.ethernetModule: (ETHERNET_STATUS_KEYS, "link_down", "ethernet_status"),
+    AlphaESSNames.fourGModule: (FOUR_G_STATUS_KEYS, "unknown_error", "four_g_status"),
+    AlphaESSNames.wifiStatus: (WIFI_STATUS_KEYS, "unknown_error", "wifi_status"),
 }
 
 
@@ -191,32 +196,22 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
     def __init__(self, coordinator, config, serial, key_supported_states, currency, device_info=None, extra_serial=None):
         """Initialize the sensor."""
         super().__init__(coordinator)
+        self.entity_description = key_supported_states
         self._config = config
         self._key = key_supported_states.key
-        self._name = key_supported_states.name
-        self._entity_category = key_supported_states.entity_category
-        self._icon = key_supported_states.icon
-        self._attr_entity_registry_enabled_default = key_supported_states.entity_registry_enabled_default
-        self._device_class = key_supported_states.device_class
-        self._state_class = key_supported_states.state_class
         self._serial = serial
         self._coordinator = coordinator
         self._extra_serial = extra_serial
-        self._identity = f"{serial}_{extra_serial}" if extra_serial else serial
-        configure_entity_identity(self, config, self._identity, self._name, ENTITY_ID_FORMAT)
+        self._attr_device_info = device_info
+        identity = f"{serial}_{extra_serial}" if extra_serial else serial
+        configure_entity_identity(self, config, identity, key_supported_states.name, ENTITY_ID_FORMAT)
 
         if key_supported_states.native_unit_of_measurement == CURRENCY_DOLLAR:
-            self._native_unit_of_measurement = currency
-        else:
-            self._native_unit_of_measurement = key_supported_states.native_unit_of_measurement
-
-        if device_info is not None:
-            self._attr_device_info = device_info
-
-    @property
-    def unique_id(self):
-        """Return a unique ID to use for this entity."""
-        return f"{self._config.entry_id}_{self._identity} - {self._name}"
+            self._attr_native_unit_of_measurement = currency
+        if enum := _ENUM_SENSORS.get(self._key):
+            # Set after the identity: native naming chooses a translation key too.
+            states, unlisted, self._attr_translation_key = enum
+            self._attr_options = list(dict.fromkeys([*states.values(), unlisted]))
 
     @property
     def _values(self):
@@ -237,12 +232,7 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available based on whether its key exists in the data."""
-        if not self.coordinator.last_update_success:
-            return False
-        if self._coordinator.data is None:
-            return False
-        serial_data = self._values
-        if not serial_data:
+        if not self.coordinator.last_update_success or not (serial_data := self._values):
             return False
 
         if (
@@ -262,15 +252,12 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
         if self._key in POWER_KEYS or self._key in EV_CONNECTOR_POWER_KEYS:
             return not serial_data.get("Telemetry Stale", False) and serial_data.get(self._key) is not None
 
-        if self._key in LOCAL_SENSOR_KEYS:
-            return serial_data.get(self._key) is not None
-
-        # Summary sensors from the getSumDataForCustomer endpoint affected by
-        # the AU server migration: a null value means the data is temporarily
-        # missing, so report unavailable rather than a misleading Unknown/0.
+        # Local logger readings, and summary sensors from the getSumDataForCustomer
+        # endpoint affected by the AU server migration: a null value means the data
+        # is temporarily missing, so report unavailable, not a misleading Unknown/0.
         # Where the data still flows (other regions) a present value keeps it
         # available.
-        if self._key in AU_MIGRATION_NULLABLE_KEYS:
+        if self._key in LOCAL_SENSOR_KEYS or self._key in AU_MIGRATION_NULLABLE_KEYS:
             return serial_data.get(self._key) is not None
 
         return self._key in serial_data
@@ -278,100 +265,11 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
     @property
     def native_value(self) -> StateType:
         """Return the value of the sensor."""
-        if self._coordinator.data is None:
-            return None
-
-        # Handle EV charger status enum
-        if self._key == AlphaESSNames.evchargerstatus:
-            raw_state = self._values.get(self._key)
-            if raw_state is None:
-                return None
-            try:
-                return EV_CHARGER_STATE_KEYS.get(int(raw_state), "unknown")
-            except (TypeError, ValueError):
-                return "unknown"
-
-        # Handle integer-mapped status sensors
-        _STATUS_LOOKUPS = {
-            AlphaESSNames.cloudConnectionStatus: (TCP_STATUS_KEYS, "connect_fail"),
-            AlphaESSNames.ethernetModule: (ETHERNET_STATUS_KEYS, "link_down"),
-            AlphaESSNames.fourGModule: (FOUR_G_STATUS_KEYS, "unknown_error"),
-            AlphaESSNames.wifiStatus: (WIFI_STATUS_KEYS, "unknown_error"),
-        }
-
-        if self._key in _STATUS_LOOKUPS:
-            raw_state = self._values.get(self._key)
-            if raw_state is None:
-                return None
-            lookup, default = _STATUS_LOOKUPS[self._key]
-            try:
-                return lookup.get(int(raw_state), default)
-            except (ValueError, TypeError):
-                return default
-
-        return self._values.get(self._key)
-
-    @property
-    def native_unit_of_measurement(self):
-        """Return the native unit of measurement of the sensor."""
-        return self._native_unit_of_measurement
-
-    @property
-    def device_class(self):
-        """Return the device_class of the sensor."""
-        return self._device_class
-
-    @property
-    def options(self) -> list[str] | None:
-        """Return the list of possible options for enum sensors."""
-        if self._key == AlphaESSNames.evchargerstatus:
-            return ["available", "preparing", "charging", "suspended_evse",
-                    "suspended_ev", "finishing", "faulted", "unknown"]
-
-        if self._key == AlphaESSNames.cloudConnectionStatus:
-            return ["connected_ok", "initialization", "not_connected_router", "dns_lookup_error",
-                    "connect_fail", "signal_too_weak", "failed_register_base_station",
-                    "sim_card_not_inserted", "not_bound_plant", "key_error", "sn_error",
-                    "communication_timeout", "communication_abort_server", "server_address_error"]
-
-        if self._key == AlphaESSNames.ethernetModule:
-            return ["link_up", "link_down"]
-
-        if self._key == AlphaESSNames.fourGModule:
-            return ["ok", "initialization", "connected_fail", "connected_lost", "unknown_error"]
-
-        if self._key == AlphaESSNames.wifiStatus:
-            return ["connection_idle", "connecting", "password_error", "ap_not_found",
-                    "connect_fail", "connected_ok", "unknown_error"]
-
-        return None
-
-    @property
-    def translation_key(self) -> str | None:
-        """Return the translation key."""
-        if self._key == AlphaESSNames.evchargerstatus and self._device_class == SensorDeviceClass.ENUM:
-            return "ev_charger_status"
-        if self._key == AlphaESSNames.cloudConnectionStatus and self._device_class == SensorDeviceClass.ENUM:
-            return "tcp_status"
-        if self._key == AlphaESSNames.ethernetModule and self._device_class == SensorDeviceClass.ENUM:
-            return "ethernet_status"
-        if self._key == AlphaESSNames.fourGModule and self._device_class == SensorDeviceClass.ENUM:
-            return "four_g_status"
-        if self._key == AlphaESSNames.wifiStatus and self._device_class == SensorDeviceClass.ENUM:
-            return "wifi_status"
-        return super().translation_key
-
-    @property
-    def state_class(self):
-        """Return the state_class of the sensor."""
-        return self._state_class
-
-    @property
-    def entity_category(self):
-        """Return the entity_category of the sensor."""
-        return self._entity_category
-
-    @property
-    def icon(self):
-        """Return the entity_category of the sensor."""
-        return self._icon
+        value = self._values.get(self._key)
+        if value is None or self._key not in _ENUM_SENSORS:
+            return value
+        states, unlisted, _ = _ENUM_SENSORS[self._key]
+        try:
+            return states.get(int(value), unlisted)
+        except (TypeError, ValueError):
+            return unlisted

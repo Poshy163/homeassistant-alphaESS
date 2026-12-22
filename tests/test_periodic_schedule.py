@@ -293,7 +293,7 @@ class TestQuickButtonSafety:
         coordinator = _seed(make_coordinator(), periodic=periodic, readable=True)
         mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
 
-        await coordinator.update_discharge("batUseCap", SERIAL, 15)
+        await coordinator.update_discharge(SERIAL, 15)
 
         payload = _periodic_payload(mock_api)
         assert len(payload["dischargeTimeList"]) == 2
@@ -313,7 +313,7 @@ class TestQuickButtonSafety:
             begin2="23:00", end2="23:45"
         )
 
-        await coordinator.update_discharge("batUseCap", SERIAL, 15)
+        await coordinator.update_discharge(SERIAL, 15)
 
         kwargs = mock_api.updateDisChargeConfigInfo.await_args.kwargs
         assert kwargs["ctrDis"] == 1
@@ -335,7 +335,7 @@ class TestQuickButtonSafety:
         coordinator = _seed(make_coordinator(), periodic=periodic, readable=True)
         mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
 
-        await coordinator.update_charge("batHighCap", SERIAL, 15)
+        await coordinator.update_charge(SERIAL, 15)
 
         payload = _periodic_payload(mock_api)
         assert len(payload["chargeTimeList"]) == 2
@@ -359,7 +359,7 @@ class TestQuickButtonSafety:
         mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
 
         with pytest.raises(ScheduleWriteError, match="does not run today"):
-            await coordinator.update_discharge("batUseCap", SERIAL, 15)
+            await coordinator.update_discharge(SERIAL, 15)
 
         mock_api.setTimeChargeBySn.assert_not_awaited()
         mock_api.updateDisChargeConfigInfo.assert_not_awaited()
@@ -373,7 +373,7 @@ class TestQuickButtonSafety:
         coordinator = _seed(make_coordinator(), periodic=periodic, readable=True)
         mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
 
-        await coordinator.update_discharge("batUseCap", SERIAL, 15)
+        await coordinator.update_discharge(SERIAL, 15)
 
         payload = _periodic_payload(mock_api)
         assert payload["dischargeTimeList"][0]["weeks"] == [today]
@@ -390,7 +390,7 @@ class TestQuickButtonSafety:
         with pytest.raises(
             ScheduleWriteError, match="quick discharge button"
         ) as excinfo:
-            await coordinator.update_discharge("batUseCap", SERIAL, 15)
+            await coordinator.update_discharge(SERIAL, 15)
 
         assert "AlphaESS app" in str(excinfo.value)
         mock_api.setTimeChargeBySn.assert_not_awaited()
@@ -1083,7 +1083,7 @@ class TestAssumedEnableFlags:
         coordinator = self._fresh(make_coordinator, option=True)
         mock_api.getTimeChargeBySn.return_value = _daily_schedule()
 
-        await coordinator.update_charge("batHighCap", SERIAL, 15)
+        await coordinator.update_charge(SERIAL, 15)
 
         payload = _periodic_payload(mock_api)
         assert (payload["gridChargeCycle"], payload["ctrDisCycle"]) == (1, 1)
@@ -1134,7 +1134,7 @@ class TestTheRemedyActuallyWorks:
         mock_api.getTimeChargeBySn.return_value = deepcopy(self._weekly())
 
         with pytest.raises(ScheduleWriteError, match="does not know whether"):
-            await coordinator.update_charge("batHighCap", SERIAL, 15)
+            await coordinator.update_charge(SERIAL, 15)
 
         # Doing what the error asks has to be enough, in either order. The
         # answers remain draft values until AlphaESS accepts a write.
@@ -1192,7 +1192,7 @@ class TestTheRemedyActuallyWorks:
         mock_api.getTimeChargeBySn.return_value = deepcopy(self._weekly())
         coordinator.stage_schedule_change(SERIAL, discharge={"ctrDis": 0})
 
-        await coordinator.update_charge("batHighCap", SERIAL, 15)
+        await coordinator.update_charge(SERIAL, 15)
         quick_payload = mock_api.setTimeChargeBySn.await_args_list[0].kwargs
         assert quick_payload["gridChargeCycle"] == 1
         assert quick_payload["ctrDisCycle"] == 1
@@ -1225,7 +1225,7 @@ class TestTheRemedyActuallyWorks:
         mock_api.getTimeChargeBySn.return_value = deepcopy(self._weekly())
         coordinator.stage_schedule_change(SERIAL, discharge={"ctrDis": 0})
 
-        await coordinator.update_charge("batHighCap", SERIAL, 15)
+        await coordinator.update_charge(SERIAL, 15)
 
         committed = coordinator._state_from_periodic(
             SERIAL, coordinator._periodic_schedules[SERIAL]
@@ -1255,7 +1255,7 @@ class TestTheRemedyActuallyWorks:
         mock_api.getTimeChargeBySn.return_value = deepcopy(self._weekly())
         coordinator.stage_schedule_change(SERIAL, discharge={"ctrDis": 0})
 
-        await coordinator.update_charge("batHighCap", SERIAL, 15)
+        await coordinator.update_charge(SERIAL, 15)
         coordinator.discard_schedule_draft(SERIAL)
 
         assert coordinator._periodic_enable_intent[SERIAL] == {
@@ -1274,7 +1274,7 @@ class TestTheRemedyActuallyWorks:
         coordinator.stage_schedule_change(SERIAL, discharge={"ctrDis": 0})
 
         with pytest.raises(ScheduleWriteError, match="does not know whether"):
-            await coordinator.update_charge("batHighCap", SERIAL, 15)
+            await coordinator.update_charge(SERIAL, 15)
 
         mock_api.setTimeChargeBySn.assert_not_awaited()
         assert coordinator.has_schedule_draft(SERIAL)

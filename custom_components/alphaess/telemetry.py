@@ -151,13 +151,13 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
         self._ev_serial = ev_serial
         self._attr_device_info = device_info
         identity = f"{serial}_{ev_serial}" if ev_serial else serial
-        self._attr_unique_id = f"{entry.entry_id}_{identity}_{self._key}"
         primary = coordinator.data[serial].get(N.evchargersn)
         prefix = serial if ev_serial == primary else identity
         entity_id_format = BINARY_ID if isinstance(self, BinarySensorEntity) else SENSOR_ID
         # Translate enum states even when using compatibility IDs.
         self._attr_translation_key = self._key
         configure_entity_identity(self, entry, prefix, self._name, entity_id_format)
+        self._attr_unique_id = f"{entry.entry_id}_{identity}_{self._key}"
 
     @property
     def available(self) -> bool:

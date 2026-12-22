@@ -1,3 +1,4 @@
+from dataclasses import replace
 
 from homeassistant.components.number import NumberMode
 from homeassistant.components.sensor import (
@@ -16,7 +17,7 @@ from .entity import (
 )
 from .enums import AlphaESSNames
 
-# Shared daily-energy and diagnostic sensors used in both FULL and LIMITED lists.
+# Daily energy and diagnostic sensors, listed after the measurements.
 _COMMON_DAILY_SENSORS: list[AlphaESSSensorDescription] = [
     AlphaESSSensorDescription(
         key=AlphaESSNames.DailyPvGeneration,
@@ -78,16 +79,12 @@ _COMMON_DAILY_SENSORS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.DailyEnergyDate,
         name="Daily Energy Date",
         icon="mdi:calendar",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.CurrencyCode,
         name="Currency Code",
         icon="mdi:currency-usd",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     # Poll diagnostics
@@ -95,24 +92,18 @@ _COMMON_DAILY_SENSORS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.PollMode,
         name="Poll Mode",
         icon="mdi:swap-vertical",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.LastPollType,
         name="Last Poll Type",
         icon="mdi:clock-fast",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.LastFullPoll,
         name="Last Full Poll",
         icon="mdi:clock-check-outline",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
@@ -120,8 +111,6 @@ _COMMON_DAILY_SENSORS: list[AlphaESSSensorDescription] = [
         name="Poll Tick Count",
         entity_registry_enabled_default=False,
         icon="mdi:counter",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     # Result of the periodic schedule read. "no_schedule_data" identifies
@@ -130,8 +119,6 @@ _COMMON_DAILY_SENSORS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.PeriodicScheduleRead,
         name="Periodic Schedule Read",
         icon="mdi:calendar-clock",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
 ]
@@ -335,7 +322,6 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.EmsStatus,
         name="EMS Status",
         icon="mdi:home-battery",
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC
     ),
     AlphaESSSensorDescription(
@@ -350,7 +336,6 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.cobat,
         name="Installed Capacity",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        state_class=None,
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         entity_category=EntityCategory.DIAGNOSTIC
     ),
@@ -365,48 +350,36 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
     AlphaESSSensorDescription(
         key=AlphaESSNames.ChargeTime1,
         name="Charge Time 1",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:clock-time-ten",
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.ChargeTime2,
         name="Charge Time 2",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:clock-time-ten",
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.DischargeTime1,
         name="Discharge Time 1",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:clock-time-ten",
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.DischargeTime2,
         name="Discharge Time 2",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:clock-time-ten",
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.ChargeRange,
         name="Charging Range",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:battery-lock-open",
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.mbat,
         name="Battery Model",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:battery-heart-variant",
     ),
@@ -414,7 +387,6 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.poinv,
         name="Inverter nominal Power",
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
-        state_class=None,
         device_class=SensorDeviceClass.POWER,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:lightning-bolt",
@@ -423,7 +395,6 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.popv,
         name="Pv nominal Power",
         native_unit_of_measurement=UnitOfPower.KILO_WATT,
-        state_class=None,
         device_class=SensorDeviceClass.POWER,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:lightning-bolt",
@@ -511,7 +482,6 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
     AlphaESSSensorDescription(
         key=AlphaESSNames.treePlanted,
         name="Trees Planted",
-        native_unit_of_measurement=None,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:tree",
     ),
@@ -533,6 +503,20 @@ FULL_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
     ),
 ] + _COMMON_DAILY_SENSORS
 
+# Not reported by models without live power data (LIMITED_INVERTER_SENSOR_LIST).
+# Their battery level comes from the day's power curve instead.
+_NOT_LIMITED = {
+    AlphaESSNames.SolarToGrid, AlphaESSNames.SolarToLoad, AlphaESSNames.Generation,
+    AlphaESSNames.PPV1, AlphaESSNames.PPV2, AlphaESSNames.PPV3, AlphaESSNames.PPV4,
+    AlphaESSNames.GridIOL1, AlphaESSNames.GridIOL2, AlphaESSNames.GridIOL3,
+    AlphaESSNames.BatterySOC, AlphaESSNames.BatteryIO,
+}
+# What differs on those models. Unique IDs embed the name, so it cannot change.
+_LIMITED_OVERRIDES = {
+    AlphaESSNames.TotalLoad: {"icon": "mdi:home-lightning-bolt"},
+    AlphaESSNames.usCapacity: {"icon": "mdi:battery-high"},
+    AlphaESSNames.carbonReduction: {"name": "Carbon Reduction"},
+}
 LIMITED_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
     AlphaESSSensorDescription(
         key=AlphaESSNames.StateOfCharge,
@@ -541,313 +525,11 @@ LIMITED_SENSOR_DESCRIPTIONS: list[AlphaESSSensorDescription] = [
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
     ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.SolarProduction,
-        name="Solar Production",
-        icon="mdi:solar-power",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
+    *(
+        replace(description, **_LIMITED_OVERRIDES.get(description.key, {}))
+        for description in FULL_SENSOR_DESCRIPTIONS if description.key not in _NOT_LIMITED
     ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.SolarToBattery,
-        name="Solar to Battery",
-        icon="mdi:battery-arrow-up",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.TotalLoad,
-        name="Total Load",
-        icon="mdi:home-lightning-bolt",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.GridToLoad,
-        name="Grid to Load",
-        icon="mdi:transmission-tower-import",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.GridToBattery,
-        name="Grid to Battery",
-        icon="mdi:battery-arrow-down",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.Charge,
-        name="Charge",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.Discharge,
-        name="Discharge",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.EVCharger,
-        name="EV Charger",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.GridIOTotal,
-        name="Instantaneous Grid I/O Total",
-        icon="mdi:transmission-tower",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.Load,
-        name="Instantaneous Load",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.Total_Generation,
-        name="Total Generation",
-        icon="mdi:solar-power-variant",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.Income,
-        name="Total Income",
-        icon="mdi:cash-multiple",
-        native_unit_of_measurement=CURRENCY_DOLLAR,
-        device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.TOTAL,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.SelfConsumption,
-        name="Self Consumption",
-        icon="mdi:home-percent",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.SelfSufficiency,
-        name="Self Sufficiency",
-        icon="mdi:home-percent",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.EmsStatus,
-        name="EMS Status",
-        icon="mdi:home-battery",
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.usCapacity,
-        name="Maximum Battery Capacity",
-        icon="mdi:battery-high",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_category=EntityCategory.DIAGNOSTIC
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.cobat,
-        name="Installed Capacity",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        state_class=None,
-        device_class=SensorDeviceClass.ENERGY_STORAGE,
-        entity_category=EntityCategory.DIAGNOSTIC
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.surplusCobat,
-        name="Current Capacity",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        state_class=SensorStateClass.MEASUREMENT,
-        device_class=SensorDeviceClass.ENERGY_STORAGE,
-        entity_category=EntityCategory.DIAGNOSTIC
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.ChargeTime1,
-        name="Charge Time 1",
-        native_unit_of_measurement=None,
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:clock-time-ten",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.ChargeTime2,
-        name="Charge Time 2",
-        native_unit_of_measurement=None,
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:clock-time-ten",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.DischargeTime1,
-        name="Discharge Time 1",
-        native_unit_of_measurement=None,
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:clock-time-ten",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.DischargeTime2,
-        name="Discharge Time 2",
-        native_unit_of_measurement=None,
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:clock-time-ten",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.ChargeRange,
-        name="Charging Range",
-        native_unit_of_measurement=None,
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:battery-lock-open",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.mbat,
-        name="Battery Model",
-        native_unit_of_measurement=None,
-        state_class=None,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:battery-heart-variant",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.poinv,
-        name="Inverter nominal Power",
-        native_unit_of_measurement=UnitOfPower.KILO_WATT,
-        state_class=None,
-        device_class=SensorDeviceClass.POWER,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:lightning-bolt",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.popv,
-        name="Pv nominal Power",
-        native_unit_of_measurement=UnitOfPower.KILO_WATT,
-        state_class=None,
-        device_class=SensorDeviceClass.POWER,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:lightning-bolt",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.pmeterDc,
-        name="pmeterDc",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:current-dc",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.ElectricVehiclePowerOne,
-        name="Electric Vehicle Power One",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:car-electric",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.ElectricVehiclePowerTwo,
-        name="Electric Vehicle Power Two",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:car-electric",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.ElectricVehiclePowerThree,
-        name="Electric Vehicle Power Three",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:car-electric",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.ElectricVehiclePowerFour,
-        name="Electric Vehicle Power Four",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:car-electric",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.pev,
-        name="pev",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:flash",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.PrealL1,
-        name="PrealL1",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:flash",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.PrealL2,
-        name="PrealL2",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:flash",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.PrealL3,
-        name="PrealL3",
-        native_unit_of_measurement=UnitOfPower.WATT,
-        device_class=SensorDeviceClass.POWER,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:flash",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.carbonReduction,
-        name="Carbon Reduction",
-        native_unit_of_measurement=UnitOfMass.KILOGRAMS,
-        device_class=SensorDeviceClass.WEIGHT,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:molecule-co2",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.treePlanted,
-        name="Trees Planted",
-        native_unit_of_measurement=None,
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:tree",
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.TodayGeneration,
-        name="Today's Generation",
-        icon="mdi:solar-power-variant",
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    AlphaESSSensorDescription(
-        key=AlphaESSNames.TodayIncome,
-        name="Today's Income",
-        icon="mdi:cash-multiple",
-        native_unit_of_measurement=CURRENCY_DOLLAR,
-        device_class=SensorDeviceClass.MONETARY,
-        state_class=SensorStateClass.TOTAL,
-    ),
-] + _COMMON_DAILY_SENSORS
+]
 
 SUPPORT_DISCHARGE_AND_CHARGE_BUTTON_DESCRIPTIONS: list[AlphaESSButtonDescription] = [
     AlphaESSButtonDescription(
@@ -952,10 +634,6 @@ DISCHARGE_AND_CHARGE_NUMBERS: list[AlphaESSNumberDescription] = [
         native_unit_of_measurement=UnitOfPower.WATT,
         native_min_value=1,
         native_max_value=100000,
-        # A step of 100 from a minimum of 1 only accepts 1, 101, 201 ... which
-        # is why a user asking for 14000 W ended up sending 14001 (#267). The
-        # API takes whole watts, and a 1 W period is a documented way to force
-        # grid-charge mode, so the minimum has to stay 1.
         native_step=1,
     ),
     AlphaESSNumberDescription(
@@ -966,10 +644,6 @@ DISCHARGE_AND_CHARGE_NUMBERS: list[AlphaESSNumberDescription] = [
         native_unit_of_measurement=UnitOfPower.WATT,
         native_min_value=1,
         native_max_value=100000,
-        # A step of 100 from a minimum of 1 only accepts 1, 101, 201 ... which
-        # is why a user asking for 14000 W ended up sending 14001 (#267). The
-        # API takes whole watts, and a 1 W period is a documented way to force
-        # grid-charge mode, so the minimum has to stay 1.
         native_step=1,
     ),
     AlphaESSNumberDescription(
@@ -980,10 +654,6 @@ DISCHARGE_AND_CHARGE_NUMBERS: list[AlphaESSNumberDescription] = [
         native_unit_of_measurement=UnitOfPower.WATT,
         native_min_value=1,
         native_max_value=100000,
-        # A step of 100 from a minimum of 1 only accepts 1, 101, 201 ... which
-        # is why a user asking for 14000 W ended up sending 14001 (#267). The
-        # API takes whole watts, and a 1 W period is a documented way to force
-        # grid-charge mode, so the minimum has to stay 1.
         native_step=1,
     ),
 ]
@@ -1097,8 +767,6 @@ LOCAL_IP_SYSTEM_SENSORS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.localIP,
         name="Local IP",
         icon="mdi:ip-network",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
@@ -1106,40 +774,30 @@ LOCAL_IP_SYSTEM_SENSORS: list[AlphaESSSensorDescription] = [
         name="WiFi Status",
         icon="mdi:wifi",
         device_class=SensorDeviceClass.ENUM,
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.connectedSSID,
         name="Connected SSID",
         icon="mdi:wifi-marker",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.softwareVersion,
         name="Software Version",
         icon="mdi:package-variant",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.hardwareVersion,
         name="Hardware Version",
         icon="mdi:chip",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.deviceSerialNumber,
         name="Device Serial Number",
         icon="mdi:identifier",
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
@@ -1147,16 +805,12 @@ LOCAL_IP_SYSTEM_SENSORS: list[AlphaESSSensorDescription] = [
         name="Cloud Connection Status",
         icon="mdi:cloud-sync",
         device_class=SensorDeviceClass.ENUM,
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.ethernetModule,
         name="Ethernet Status",
         device_class=SensorDeviceClass.ENUM,
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:ethernet"
     ),
@@ -1164,8 +818,6 @@ LOCAL_IP_SYSTEM_SENSORS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.fourGModule,
         name="4G Status",
         device_class=SensorDeviceClass.ENUM,
-        native_unit_of_measurement=None,
-        state_class=None,
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:signal-4g"
     ),
@@ -1177,38 +829,28 @@ EV_CHARGING_DETAILS: list[AlphaESSSensorDescription] = [
         key=AlphaESSNames.evchargersn,
         name="EV Charger S/N",
         icon="mdi:ev-station",
-        native_unit_of_measurement=None,
-        state_class=None,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.evchargermodel,
         name="EV Charger Model",
         icon="mdi:ev-station",
-        native_unit_of_measurement=None,
-        state_class=None,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.evchargercount,
         name="EV Charger Count",
         icon="mdi:ev-station",
         entity_category=EntityCategory.DIAGNOSTIC,
-        native_unit_of_measurement=None,
-        state_class=None,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.evchargerstatusraw,
         name="EV Charger Status Raw",
         icon="mdi:ev-station",
-        native_unit_of_measurement=None,
-        state_class=None,
     ),
     AlphaESSSensorDescription(
         key=AlphaESSNames.evchargerstatus,
         name="EV Charger Status",
         icon="mdi:ev-station",
         device_class=SensorDeviceClass.ENUM,
-        native_unit_of_measurement=None,
-        state_class=None,
     ),
 ]
 

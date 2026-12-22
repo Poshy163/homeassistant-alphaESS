@@ -274,13 +274,6 @@ class TestBinarySensorEntity:
         coordinator.data = {SERIAL: {}}
         assert self._make(coordinator).is_on is None
 
-    def test_is_on_none_when_no_direction(self, make_coordinator):
-        coordinator = make_coordinator()
-        coordinator.data = {SERIAL: {AlphaESSNames.evchargerstatusraw: 2}}
-        sensor = self._make(coordinator)
-        sensor._direction = None
-        assert sensor.is_on is None
-
     def test_available(self, make_coordinator):
         coordinator = make_coordinator()
         coordinator.data = {SERIAL: {"EV Charger S/N": "EV123"}}

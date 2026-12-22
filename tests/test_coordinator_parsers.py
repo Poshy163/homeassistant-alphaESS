@@ -39,18 +39,18 @@ class TestDataProcessor:
 
 class TestTimeHelper:
     def test_get_rounded_time_format(self):
-        value = TimeHelper.get_rounded_time()
+        value = TimeHelper.calculate_time_window(0)[0]
         hours, minutes = value.split(":")
         assert 0 <= int(hours) <= 23
         assert int(minutes) in (0, 15, 30, 45)
 
     def test_get_rounded_time_past_45_rolls_to_next_hour(self, freezer):
         freezer.move_to("2026-06-11 10:50:00")
-        assert TimeHelper.get_rounded_time() == "11:00"
+        assert TimeHelper.calculate_time_window(0)[0] == "11:00"
 
     def test_get_rounded_time_mid_hour(self, freezer):
         freezer.move_to("2026-06-11 10:20:00")
-        assert TimeHelper.get_rounded_time() == "10:30"
+        assert TimeHelper.calculate_time_window(0)[0] == "10:30"
 
     def test_calculate_time_window(self):
         start, end = TimeHelper.calculate_time_window(60)

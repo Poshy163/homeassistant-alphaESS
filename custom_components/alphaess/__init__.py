@@ -80,15 +80,11 @@ def _build_ip_address_map(entry: ConfigEntry) -> dict[str, str | None]:
             serial = subentry.data.get(CONF_SERIAL_NUMBER)
             ip_addr = subentry.data.get(CONF_IP_ADDRESS, "")
             if serial:
-                # Validate IP address
-                if ip_addr and ip_addr != "0" and ip_addr.strip():
-                    try:
-                        ipaddress.ip_address(ip_addr)
-                        ip_map[serial] = ip_addr
-                    except ValueError:
-                        ip_map[serial] = None
-                else:
-                    ip_map[serial] = None
+                try:
+                    ipaddress.ip_address(ip_addr)
+                    ip_map[serial] = ip_addr
+                except ValueError:
+                    ip_map[serial] = None  # Not configured, or not an address.
     return ip_map
 
 
@@ -108,6 +104,22 @@ def _has_inverter_subentries(entry: ConfigEntry) -> bool:
     return any(
         subentry.subentry_type == SUBENTRY_TYPE_INVERTER
         for subentry in entry.subentries.values()
+    )
+
+
+def _interval(entry: ConfigEntry, option: str, default: int, minimum: int, maximum: int) -> timedelta:
+    """Return a polling interval option, kept within its limits."""
+    try:
+        seconds = int(entry.options.get(option, default))
+    except (TypeError, ValueError):
+        seconds = default
+    return timedelta(seconds=max(minimum, min(maximum, seconds)))
+
+
+def _clear_option(hass: HomeAssistant, entry: ConfigEntry, option: str) -> None:
+    """Remove a one-time migration option once it has been handled."""
+    hass.config_entries.async_update_entry(
+        entry, options={k: v for k, v in entry.options.items() if k != option},
     )
 
 
@@ -349,56 +361,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
 
         # Clear the temporary migrated IP from options (keep cleanup flag)
         if migrated_ip:
-            remaining_options = {
-                k: v for k, v in entry.options.items()
-                if k != "_migrated_ip"
-            }
-            hass.config_entries.async_update_entry(entry, options=remaining_options)
+            _clear_option(hass, entry, "_migrated_ip")
 
         # Rebuild IP map now that subentries exist
         ip_address_map = _build_ip_address_map(entry)
-
-    inverter_models = _build_inverter_model_list(entry)
-
-    scan_interval_seconds = entry.options.get(
-        CONF_SCAN_INTERVAL_SECONDS,
-        DEFAULT_SCAN_INTERVAL_SECONDS,
-    )
-    try:
-        scan_interval_seconds = int(scan_interval_seconds)
-    except (TypeError, ValueError):
-        scan_interval_seconds = DEFAULT_SCAN_INTERVAL_SECONDS
-
-    scan_interval_seconds = max(
-        MIN_SCAN_INTERVAL_SECONDS,
-        min(MAX_SCAN_INTERVAL_SECONDS, scan_interval_seconds),
-    )
-
-    # Alt polling mode settings
-    alt_polling_mode = entry.options.get(CONF_ALT_POLLING_MODE, False)
-    fast_scan_interval_seconds = entry.options.get(
-        CONF_FAST_SCAN_INTERVAL_SECONDS,
-        DEFAULT_FAST_SCAN_INTERVAL_SECONDS,
-    )
-    try:
-        fast_scan_interval_seconds = int(fast_scan_interval_seconds)
-    except (TypeError, ValueError):
-        fast_scan_interval_seconds = DEFAULT_FAST_SCAN_INTERVAL_SECONDS
-
-    fast_scan_interval_seconds = max(
-        MIN_FAST_SCAN_INTERVAL_SECONDS,
-        min(MAX_FAST_SCAN_INTERVAL_SECONDS, fast_scan_interval_seconds),
-    )
 
     _coordinator = AlphaESSDataUpdateCoordinator(
         hass,
         client=client,
         ip_address_map=ip_address_map,
-        inverter_models=inverter_models,
+        inverter_models=_build_inverter_model_list(entry),
         entry=entry,
-        scan_interval=timedelta(seconds=scan_interval_seconds),
-        alt_polling_mode=alt_polling_mode,
-        fast_scan_interval=timedelta(seconds=fast_scan_interval_seconds),
+        scan_interval=_interval(
+            entry, CONF_SCAN_INTERVAL_SECONDS, DEFAULT_SCAN_INTERVAL_SECONDS,
+            MIN_SCAN_INTERVAL_SECONDS, MAX_SCAN_INTERVAL_SECONDS,
+        ),
+        alt_polling_mode=entry.options.get(CONF_ALT_POLLING_MODE, False),
+        fast_scan_interval=_interval(
+            entry, CONF_FAST_SCAN_INTERVAL_SECONDS, DEFAULT_FAST_SCAN_INTERVAL_SECONDS,
+            MIN_FAST_SCAN_INTERVAL_SECONDS, MAX_FAST_SCAN_INTERVAL_SECONDS,
+        ),
         assume_schedule_flags_enabled=bool(
             entry.options.get(CONF_ASSUME_SCHEDULE_FLAGS, False)
         ),
@@ -420,11 +402,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
     # entity registry entries, user names, areas and disabled preferences.
     if entry.options.get("_needs_device_cleanup") and _migrate_devices_to_subentries(hass, entry):
         # Clear the flag so this only runs once
-        new_options = {
-            k: v for k, v in entry.options.items()
-            if k != "_needs_device_cleanup"
-        }
-        hass.config_entries.async_update_entry(entry, options=new_options)
+        _clear_option(hass, entry, "_needs_device_cleanup")
 
     # Chargers share the inverter subentry so the integration page can nest
     # their device rows. Registry conversion retains existing device/entity IDs.
@@ -447,11 +425,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
     # Only runs once (when flag is set during config entry migration).
     if entry.options.get("_needs_entity_id_migration"):
         _migrate_entity_ids(hass, entry)
-        new_options = {
-            k: v for k, v in entry.options.items()
-            if k != "_needs_entity_id_migration"
-        }
-        hass.config_entries.async_update_entry(entry, options=new_options)
+        _clear_option(hass, entry, "_needs_entity_id_migration")
 
     # No update listener: the options flow inherits OptionsFlowWithReload,
     # so HA reloads the entry automatically when options change.

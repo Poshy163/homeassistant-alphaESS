@@ -217,7 +217,7 @@ def _resolve_entry_for_export(hass: HomeAssistant, data: Mapping[str, Any]) -> C
     entry_id = data.get("config_entry_id")
     if entry_id:
         entry = hass.config_entries.async_get_entry(entry_id)
-        if entry is None or entry.domain != DOMAIN or entry not in entries:
+        if entry not in entries:
             raise ServiceValidationError(
                 f"No loaded AlphaESS config entry has id {entry_id}"
             )
@@ -231,7 +231,7 @@ def _resolve_entry_for_export(hass: HomeAssistant, data: Mapping[str, Any]) -> C
         )
         if device is None:
             raise ServiceValidationError(f"No device has id {device_id}")
-        if entry is None or entry not in entries:
+        if entry not in entries:
             raise ServiceValidationError(
                 f"Device {device_id} does not belong to a loaded AlphaESS config entry"
             )
@@ -257,6 +257,6 @@ async def _async_service_export_raw_snapshot(call: ServiceCall) -> ServiceRespon
     try:
         integration = await async_get_integration(call.hass, DOMAIN)
         version = str(integration.version)
-    except Exception:  # noqa: BLE001 - the export must not fail on metadata
+    except Exception:  # The export must not fail on metadata.
         version = "unknown"
     return build_raw_snapshot(entry, entry.runtime_data, version=version)

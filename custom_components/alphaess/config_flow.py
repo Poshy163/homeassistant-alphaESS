@@ -30,6 +30,7 @@ from homeassistant.util import dt as dt_util
 
 from alphaess.alphaess import AlphaESSApiError
 
+from .button import create_persistent_notification as _notify
 from .client import AlphaESSClient
 from .const import (
     AUTH_FAILURE_CODES,
@@ -57,17 +58,6 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-
-async def _notify(hass: HomeAssistant, message: str, title: str = "AlphaESS") -> None:
-    """Create a persistent notification."""
-    await hass.services.async_call(
-        "persistent_notification",
-        "create",
-        {"title": title, "message": message},
-        blocking=True,
-    )
-
 
 _PASSWORD = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
@@ -154,7 +144,7 @@ class AlphaESSConfigFlow(ConfigFlow, domain=DOMAIN):
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
             else:
-                # Build subentries for discovered inverters and EV chargers
+                # Build subentries for discovered inverters
                 subentries = []
 
                 for unit in result["ess_list"]:
@@ -446,8 +436,8 @@ class AlphaESSInverterSubentryFlowHandler(ConfigSubentryFlow):
                         serial, result,
                     )
                     accepted = True
-                except AlphaESSApiError as e:
-                    if e.code == 6005:
+                except Exception as e:
+                    if isinstance(e, AlphaESSApiError) and e.code == 6005:
                         # Already unbound is the requested end state; remove the
                         # stale HA subentry instead of trapping the user in it.
                         _LOGGER.info("System %s was already unbound", serial)
@@ -456,10 +446,6 @@ class AlphaESSInverterSubentryFlowHandler(ConfigSubentryFlow):
                         _LOGGER.error("Failed to unbind system %s: %s", serial, e)
                         errors["base"] = "unbind_failed"
                         await _notify(self.hass, f"Failed to unbind inverter {serial}: {e}", "AlphaESS Unbind Failed")
-                except Exception as e:
-                    _LOGGER.error("Failed to unbind system %s: %s", serial, e)
-                    errors["base"] = "unbind_failed"
-                    await _notify(self.hass, f"Failed to unbind inverter {serial}: {e}", "AlphaESS Unbind Failed")
                 if accepted:
                     await _notify(self.hass, f"Inverter {serial} has been successfully unbound from your account. The integration will reload.", "AlphaESS Unbind Successful")
 

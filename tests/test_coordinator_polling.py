@@ -246,7 +246,7 @@ class TestChargeDischargeCommands:
         periodic = _periodic_schedule()
         mock_api.getTimeChargeBySn.return_value = periodic
 
-        await coordinator.update_discharge("batUseCap", SERIAL, 30)
+        await coordinator.update_discharge(SERIAL, 30)
 
         mock_api.getTimeChargeBySn.assert_awaited_once_with(SERIAL)
         # Discharge is periodic-only; the retired legacy endpoints stay quiet.
@@ -273,7 +273,7 @@ class TestChargeDischargeCommands:
             "timeDisf2": "23:00", "timeDise2": "23:30",
         }
 
-        await coordinator.update_discharge("batUseCap", SERIAL, 30)
+        await coordinator.update_discharge(SERIAL, 30)
 
         kwargs = mock_api.updateDisChargeConfigInfo.await_args.kwargs
         assert kwargs["ctrDis"] == 1
@@ -291,7 +291,7 @@ class TestChargeDischargeCommands:
         periodic = _periodic_schedule()
         mock_api.getTimeChargeBySn.return_value = periodic
 
-        await coordinator.update_charge("batHighCap", SERIAL, 60)
+        await coordinator.update_charge(SERIAL, 60)
 
         mock_api.getTimeChargeBySn.assert_awaited_once_with(SERIAL)
         # Charge is periodic-only; the retired legacy endpoints stay quiet.
@@ -317,7 +317,7 @@ class TestChargeDischargeCommands:
             "timeChaf2": "06:00", "timeChae2": "07:00",
         }
 
-        await coordinator.update_charge("batHighCap", SERIAL, 60)
+        await coordinator.update_charge(SERIAL, 60)
 
         kwargs = mock_api.updateChargeConfigInfo.await_args.kwargs
         assert kwargs["gridCharge"] == 1
@@ -333,7 +333,7 @@ class TestChargeDischargeCommands:
         mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
 
         with pytest.raises(ScheduleWriteError):
-            await coordinator.update_charge("batHighCap", SERIAL, 60)
+            await coordinator.update_charge(SERIAL, 60)
         mock_api.getTimeChargeBySn.assert_not_awaited()
         mock_api.setTimeChargeBySn.assert_not_awaited()
         coordinator.async_set_updated_data.assert_not_called()
@@ -346,7 +346,7 @@ class TestChargeDischargeCommands:
         mock_api.getTimeChargeBySn.return_value = None
 
         with pytest.raises(ScheduleWriteError, match="could not be read safely"):
-            await coordinator.update_charge("batHighCap", SERIAL, 60)
+            await coordinator.update_charge(SERIAL, 60)
 
         mock_api.setTimeChargeBySn.assert_not_awaited()
         mock_api.updateChargeConfigInfo.assert_not_awaited()
@@ -524,13 +524,6 @@ class TestNormalPolling:
         # The retired legacy config endpoints are never polled.
         mock_api.getChargeConfigInfo.assert_not_awaited()
         mock_api.getDisChargeConfigInfo.assert_not_awaited()
-
-    async def test_poll_with_none_data_initializes(self, make_coordinator, mock_api):
-        coordinator = make_coordinator()
-        coordinator.data = None
-        _configure_success_api(mock_api)
-        data = await coordinator._async_update_data()
-        assert SERIAL in data
 
     async def test_empty_units(self, make_coordinator, mock_api):
         coordinator = make_coordinator()

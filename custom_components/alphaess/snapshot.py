@@ -43,29 +43,22 @@ TO_REDACT_LOCAL = frozenset({
     "sn", "key", "apn", "username", "password",
 })
 
-_SYSTEM_KEYS = ("sysSn",)
-_CHARGER_KEYS = ("evchargerSn",)
 
-
-def _plain_key(key: Any) -> Any:
-    """Return a JSON-safe dict key: enum members become their value."""
-    if isinstance(key, Enum):
-        return key.value
-    return key
+def _add(target: list[str], serial: Any) -> None:
+    """Remember a serial once, in the order it was first seen."""
+    if isinstance(serial, str) and serial and serial not in target:
+        target.append(serial)
 
 
 def _collect_ids(value: Any, inverters: list[str], chargers: list[str]) -> None:
     """Add every system/charger serial named inside a response."""
     if isinstance(value, dict):
         for key, item in value.items():
-            if key in _SYSTEM_KEYS and isinstance(item, str) and item:
-                if item not in inverters:
-                    inverters.append(item)
-            elif key in _CHARGER_KEYS and isinstance(item, str) and item:
-                if item not in chargers:
-                    chargers.append(item)
-            else:
-                _collect_ids(item, inverters, chargers)
+            if key == "sysSn":
+                _add(inverters, item)
+            elif key == "evchargerSn":
+                _add(chargers, item)
+            _collect_ids(item, inverters, chargers)
     elif isinstance(value, list | tuple):
         for item in value:
             _collect_ids(item, inverters, chargers)
@@ -83,10 +76,6 @@ def _serial_map(
     """
     inverters: list[str] = [serial for serial in (coordinator.data or {}) if serial]
     chargers: list[str] = []
-
-    def _add(target: list[str], serial: Any) -> None:
-        if isinstance(serial, str) and serial and serial not in target:
-            target.append(serial)
 
     for subentry in entry.subentries.values():
         if subentry.subentry_type == SUBENTRY_TYPE_INVERTER:
@@ -128,7 +117,7 @@ def _walk(value: Any, serial_map: dict[str, str]) -> Any:
     """Return a JSON-safe copy with every serial replaced."""
     if isinstance(value, dict):
         return {
-            _walk(_plain_key(key), serial_map): _walk(item, serial_map)
+            _walk(key, serial_map): _walk(item, serial_map)
             for key, item in value.items()
         }
     if isinstance(value, list | tuple | set):
@@ -196,7 +185,7 @@ def build_raw_snapshot(
         "redaction": {
             "inverters": sum(1 for name in serial_map.values() if name.startswith("inverter_")),
             "ev_chargers": sum(1 for name in serial_map.values() if name.startswith("ev_charger_")),
-            "keys": sorted(str(_plain_key(key)) for key in TO_REDACT_RAW | TO_REDACT_LOCAL),
+            "keys": sorted(TO_REDACT_RAW | TO_REDACT_LOCAL),
             "note": (
                 "Serials are replaced by inverter_N / ev_charger_N wherever they "
                 "appear, matching the diagnostics download. Responses are the "

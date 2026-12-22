@@ -47,12 +47,7 @@ def normalize_currency_unit(value: str | None, fallback: str | None) -> str | No
     one of them, and otherwise to the most common. Anything unrecognised falls
     back rather than guessing.
     """
-    if value is None:
-        return fallback
-
-    normalized = value.strip()
-    if not normalized:
-        return fallback
+    normalized = (value or "").strip()
 
     # Already a 3-letter ISO code
     if len(normalized) == 3 and normalized.isalpha():
@@ -60,12 +55,8 @@ def normalize_currency_unit(value: str | None, fallback: str | None) -> str | No
 
     candidates = SYMBOL_TO_ISO.get(normalized)
     if not candidates:
-        # Unknown symbol - the configured currency is a better answer than a guess.
+        # Missing or unknown - the configured currency is a better answer than a guess.
         return fallback
 
-    if len(candidates) > 1 and fallback:
-        configured = fallback.strip().upper()
-        if configured in candidates:
-            return configured
-
-    return candidates[0]
+    configured = (fallback or "").strip().upper()
+    return configured if configured in candidates else candidates[0]

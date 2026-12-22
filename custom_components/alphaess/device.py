@@ -98,33 +98,27 @@ def async_migrate_charger_devices(
             *dr.async_child_entries_for_config_entry(registry, entry.entry_id),
         ]
 
+    def _add(ev_serial: str, parent_serial: str, model: str | None) -> str:
+        """Record a charger under the system that reports it, and return its key."""
+        key = ev_serial.upper()
+        parents.setdefault(key, set()).add(parent_serial.upper())
+        charger_serials[key] = ev_serial
+        if model := _known_charger_model(model):
+            charger_models[key] = model
+        return key
+
     for subentry in entry.subentries.values():
         ev_serial = subentry.data.get(CONF_SERIAL_NUMBER)
         parent_serial = subentry.data.get(CONF_PARENT_INVERTER)
         if subentry.subentry_type == SUBENTRY_TYPE_EV_CHARGER and ev_serial and parent_serial:
-            key = ev_serial.upper()
-            parents.setdefault(key, set()).add(parent_serial.upper())
-            charger_serials[key] = ev_serial
+            key = _add(ev_serial, parent_serial, subentry.data.get(CONF_EV_CHARGER_MODEL))
             legacy_subentry_ids.setdefault(key, set()).add(subentry.subentry_id)
-            if model := _known_charger_model(subentry.data.get(CONF_EV_CHARGER_MODEL)):
-                charger_models[key] = model
     for serial, values in data.items():
         if ev_serial := values.get(AlphaESSNames.evchargersn):
-            key = ev_serial.upper()
-            parents.setdefault(key, set()).add(serial.upper())
-            charger_serials[key] = ev_serial
-            data_serials[key] = serial
-            if model := _known_charger_model(values.get(AlphaESSNames.evchargermodel)):
-                charger_models[key] = model
-
+            data_serials[_add(ev_serial, serial, values.get(AlphaESSNames.evchargermodel))] = serial
     for serial, chargers in (extra or {}).items():
         for ev_serial, values in chargers.items():
-            key = ev_serial.upper()
-            parents.setdefault(key, set()).add(serial.upper())
-            charger_serials[key] = ev_serial
-            data_serials[key] = (serial, ev_serial)
-            if model := _known_charger_model(values.get(AlphaESSNames.evchargermodel)):
-                charger_models[key] = model
+            data_serials[_add(ev_serial, serial, values.get(AlphaESSNames.evchargermodel))] = (serial, ev_serial)
 
     for key, parent_serials in parents.items():
         if len(parent_serials) != 1 or key in parent_serials:

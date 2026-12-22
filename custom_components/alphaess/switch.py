@@ -33,10 +33,6 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
     """Set up AlphaESS switch entities."""
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
-    switch_descriptions = {
-        description.key: description for description in CHARGE_DISCHARGE_SWITCHES
-    }
-
     for subentry in entry.subentries.values():
         if subentry.subentry_type != SUBENTRY_TYPE_INVERTER:
             continue
@@ -52,20 +48,18 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
         switch_entities: list[SwitchEntity] = []
 
         if model not in INVERTER_SETTING_BLACKLIST:
-            for description in switch_descriptions:
+            for description in CHARGE_DISCHARGE_SWITCHES:
                 switch_entities.append(
                     AlphaSwitch(
-                        coordinator, serial, entry,
-                        switch_descriptions[description],
+                        coordinator, serial, entry, description,
                         device_info=inverter_device_info,
                     )
                 )
 
-        if switch_entities:
-            async_add_entities(
-                switch_entities,
-                config_subentry_id=subentry.subentry_id,
-            )
+        async_add_entities(
+            switch_entities,
+            config_subentry_id=subentry.subentry_id,
+        )
 
 
 class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
@@ -79,20 +73,14 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
 
     def __init__(self, coordinator, serial, config, description, device_info=None):
         super().__init__(coordinator)
+        self.entity_description = description
         self._coordinator = coordinator
         self._serial = serial
-        self._config = config
-        self._description = description
-        self._name = description.name
-        self._icon = description.icon
-        self._entity_category = description.entity_category
         self._coordinator_key = description.coordinator_key
         self._optimistic_state: bool | None = None
         self._pending_restore: int | None = None
-        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
-
-        if device_info is not None:
-            self._attr_device_info = device_info
+        self._attr_device_info = device_info
+        configure_entity_identity(self, config, serial, description.name, ENTITY_ID_FORMAT)
 
     @property
     def is_on(self) -> bool | None:
@@ -238,15 +226,3 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
             self._coordinator.inverter_cloud_available(self._serial)
             and self._coordinator.can_modify_time_controls(self._serial)
         )
-
-    @property
-    def unique_id(self):
-        return f"{self._config.entry_id}_{self._serial} - {self._name}"
-
-    @property
-    def entity_category(self):
-        return self._entity_category
-
-    @property
-    def icon(self):
-        return self._icon

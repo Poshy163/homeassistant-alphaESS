@@ -59,10 +59,6 @@ def _reserve_unique_id(entry, serial: str) -> str:
 def async_setup_entry(hass, entry, async_add_entities) -> None:
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
 
-    full_number_supported_states = {
-        description.key: description for description in DISCHARGE_AND_CHARGE_NUMBERS
-    }
-
     for subentry in entry.subentries.values():
         if subentry.subentry_type == SUBENTRY_TYPE_INVERTER:
             serial = subentry.data.get(CONF_SERIAL_NUMBER)
@@ -82,11 +78,10 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
             ):
                 number_entities.append(AlphaBackupReserveNumber(coordinator, serial, entry, inverter_device_info))
             if model not in INVERTER_SETTING_BLACKLIST:
-                for description in full_number_supported_states:
+                for description in DISCHARGE_AND_CHARGE_NUMBERS:
                     number_entities.append(
                         AlphaNumber(
-                            coordinator, serial, entry,
-                            full_number_supported_states[description],
+                            coordinator, serial, entry, description,
                             device_info=inverter_device_info,
                         )
                     )
@@ -107,30 +102,26 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
                         )
                     )
 
-            if number_entities:
-                async_add_entities(
-                    number_entities,
-                    config_subentry_id=subentry.subentry_id,
-                )
+            async_add_entities(
+                number_entities,
+                config_subentry_id=subentry.subentry_id,
+            )
 
 
 class AlphaNumber(CoordinatorEntity, RestoreNumber):
     """Battery use capacity number entity."""
 
+    _attr_mode = NumberMode.BOX
+
     def __init__(self, coordinator, serial, config, full_number_supported_states, device_info=None):
         super().__init__(coordinator)
+        self.entity_description = full_number_supported_states
         self._coordinator = coordinator
         self._serial = serial
-        self._config = config
         self.key = full_number_supported_states.key
-        self._entity_category = full_number_supported_states.entity_category
-        self._native_unit_of_measurement = full_number_supported_states.native_unit_of_measurement
-        self._icon = full_number_supported_states.icon
         self._name = full_number_supported_states.name
+        self._attr_device_info = device_info
         configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
-        self._attr_native_min_value = full_number_supported_states.native_min_value
-        self._attr_native_max_value = full_number_supported_states.native_max_value
-        self._attr_native_step = full_number_supported_states.native_step
 
         if self.key is AlphaESSNames.batHighCap:
             self._def_initial_value = float(90)
@@ -138,9 +129,6 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
             self._def_initial_value = float(10)
         else:
             self._def_initial_value = None
-
-        if device_info is not None:
-            self._attr_device_info = device_info
 
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:
@@ -175,7 +163,6 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
                 self._name, self._def_initial_value,
             )
         self.save_value(self._attr_native_value)
-        self.async_write_ha_state()
 
     def save_value(self, value):
         """Persist the value on the coordinator for charge/discharge commands."""
@@ -249,30 +236,6 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
             and self._coordinator.can_modify_time_controls(self._serial)
         )
 
-    @property
-    def native_value(self):
-        return self._attr_native_value
-
-    @property
-    def mode(self) -> NumberMode:
-        return NumberMode.BOX
-
-    @property
-    def native_unit_of_measurement(self):
-        return self._native_unit_of_measurement
-
-    @property
-    def unique_id(self):
-        return f"{self._config.entry_id}_{self._serial} - {self._name}"
-
-    @property
-    def entity_category(self):
-        return self._entity_category
-
-    @property
-    def icon(self):
-        return self._icon
-
 
 class AlphaBackupReserveNumber(CoordinatorEntity, NumberEntity):
     """The inverter's legacy reserve in owner-confirmed Self-Consumption mode."""
@@ -287,7 +250,6 @@ class AlphaBackupReserveNumber(CoordinatorEntity, NumberEntity):
     def __init__(self, coordinator, serial, entry, device_info):
         super().__init__(coordinator)
         self._serial = serial
-        self._attr_unique_id = _reserve_unique_id(entry, serial)
         self._attr_device_info = device_info
         configure_entity_identity(self, entry, serial, _BACKUP_RESERVE_NAME, ENTITY_ID_FORMAT)
 
@@ -313,22 +275,12 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
 
     def __init__(self, coordinator, serial, config, description, ev_serial=None, device_info=None):
         super().__init__(coordinator)
+        self.entity_description = description
         self._coordinator = coordinator
         self._serial = serial
         self._ev_serial = ev_serial
-        self._config = config
-        self._description = description
-        self._name = description.name
-        self._icon = description.icon
-        self._entity_category = description.entity_category
-        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
-        self._attr_native_min_value = description.native_min_value
-        self._attr_native_max_value = description.native_max_value
-        self._attr_native_step = description.native_step
-        self._attr_mode = description.mode
-
-        if device_info is not None:
-            self._attr_device_info = device_info
+        self._attr_device_info = device_info
+        configure_entity_identity(self, config, serial, description.name, ENTITY_ID_FORMAT)
 
     @property
     def native_value(self) -> float | None:
@@ -368,19 +320,3 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
             and self._coordinator.has_ev_chargers(self._serial)
             and serial_data.get(AlphaESSNames.evchargersn) in (None, self._ev_serial)
         )
-
-    @property
-    def native_unit_of_measurement(self):
-        return "A"
-
-    @property
-    def unique_id(self):
-        return f"{self._config.entry_id}_{self._serial} - {self._name}"
-
-    @property
-    def entity_category(self):
-        return self._entity_category
-
-    @property
-    def icon(self):
-        return self._icon

@@ -1,6 +1,4 @@
 """Binary sensor platform for AlphaESS integration."""
-import logging
-
 from homeassistant.components.binary_sensor import ENTITY_ID_FORMAT, BinarySensorEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -16,8 +14,6 @@ from .entity import configure_entity_identity
 from .enums import AlphaESSNames
 from .sensorlist import EV_CHARGER_BINARY_SENSORS, INVERTER_BINARY_SENSORS
 from .telemetry import ev_binary_sensors, inverter_binary_sensors
-
-_LOGGER = logging.getLogger(__name__)
 
 # Read-only platform; the coordinator centralizes polling.
 PARALLEL_UPDATES = 0
@@ -65,8 +61,7 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
                         )
                     )
 
-            if entities:
-                async_add_entities(entities, config_subentry_id=subentry.subentry_id)
+            async_add_entities(entities, config_subentry_id=subentry.subentry_id)
 
 
 class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
@@ -77,23 +72,16 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
     flags), and must never be interpreted as Time Based Control mode.
     """
 
-    # Keep the original unique ID so an existing diagnostic entity is renamed
-    # in place instead of leaving an orphan after this semantic correction.
-    _LEGACY_UNIQUE_ID_NAME = "Time Based Control Active"
-
     def __init__(self, coordinator, serial, config, description, device_info=None):
         super().__init__(coordinator)
+        self.entity_description = description
         self._coordinator = coordinator
         self._serial = serial
-        self._config = config
-        self._description = description
-        self._name = description.name
-        self._icon = description.icon
-        self._entity_category = description.entity_category
-        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
-
-        if device_info is not None:
-            self._attr_device_info = device_info
+        self._attr_device_info = device_info
+        configure_entity_identity(self, config, serial, description.name, ENTITY_ID_FORMAT)
+        # Keep the original unique ID so an existing diagnostic entity is renamed
+        # in place instead of leaving an orphan after this semantic correction.
+        self._attr_unique_id = f"{config.entry_id}_{serial} - Time Based Control Active"
 
     @property
     def is_on(self) -> bool | None:
@@ -113,49 +101,25 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
             AlphaESSNames.ScheduleFlagsEnabled
         ) is not None
 
-    @property
-    def unique_id(self):
-        return (
-            f"{self._config.entry_id}_{self._serial} - "
-            f"{self._LEGACY_UNIQUE_ID_NAME}"
-        )
-
-    @property
-    def entity_category(self):
-        return self._entity_category
-
-    @property
-    def icon(self):
-        return self._icon
-
 
 class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
     """Readiness sensor for EV charger start/stop commands."""
 
     def __init__(self, coordinator, serial, config, description, ev_serial=None, extra=False, device_info=None):
         super().__init__(coordinator)
+        self.entity_description = description
         self._coordinator = coordinator
         self._serial = serial
-        self._config = config
-        self._description = description
         self._ev_serial = ev_serial
-        self._name = description.name
-        self._icon = description.icon
-        self._entity_category = description.entity_category
         self._direction = description.direction
         self._extra = extra
-        self._identity = f"{serial}_{ev_serial}" if extra else serial
-        configure_entity_identity(self, config, self._identity, self._name, ENTITY_ID_FORMAT)
-
-        if device_info is not None:
-            self._attr_device_info = device_info
+        self._attr_device_info = device_info
+        identity = f"{serial}_{ev_serial}" if extra else serial
+        configure_entity_identity(self, config, identity, description.name, ENTITY_ID_FORMAT)
 
     @property
     def is_on(self) -> bool | None:
         """Return readiness to execute EV command."""
-        if self._direction is None:
-            return None
-
         if self._coordinator.get_ev_charger_status_raw(self._serial, self._ev_serial if self._extra else None) is None:
             return None
 
@@ -172,15 +136,3 @@ class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
             return self._ev_serial in self._coordinator.extra_chargers.get(self._serial, {})
         serial_data = self._coordinator.data.get(self._serial, {})
         return serial_data.get("EV Charger S/N") is not None
-
-    @property
-    def unique_id(self):
-        return f"{self._config.entry_id}_{self._identity} - {self._name}"
-
-    @property
-    def entity_category(self):
-        return self._entity_category
-
-    @property
-    def icon(self):
-        return self._icon

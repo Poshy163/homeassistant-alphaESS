@@ -1,7 +1,6 @@
 """Entity descriptions and shared entity helpers for AlphaESS."""
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from homeassistant.components.binary_sensor import BinarySensorEntityDescription
@@ -36,6 +35,7 @@ def configure_entity_identity(
     name and device context. Both modes keep the historical unique ID, which
     gives registered entities precedence over these defaults on every reload.
     """
+    entity._attr_unique_id = f"{entry.entry_id}_{serial} - {name}"
     if entry.options.get(CONF_USE_HA_ENTITY_IDS, False):
         entity._attr_has_entity_name = True
         entity._attr_translation_key = slugify(name)
@@ -48,18 +48,10 @@ def configure_entity_identity(
 class AlphaESSSensorDescription(SensorEntityDescription):
     """Class to describe an AlphaESS sensor."""
 
-    native_value: Callable[
-                      [str | int | float], str | int | float
-                  ] | None = lambda val: val
-
 
 @dataclass(frozen=True)
 class AlphaESSButtonDescription(ButtonEntityDescription):
     """Class to describe an AlphaESS Button."""
-
-    native_value: Callable[
-                      [str | int | float], str | int | float
-                  ] | None = lambda val: val
 
 
 @dataclass(frozen=True)
@@ -72,10 +64,6 @@ class AlphaESSBinarySensorDescription(BinarySensorEntityDescription):
 @dataclass(frozen=True)
 class AlphaESSNumberDescription(NumberEntityDescription):
     """Class to describe an AlphaESS Number."""
-
-    native_value: Callable[
-                      [str | int | float], str | int | float
-                  ] | None = lambda val: val
 
 
 @dataclass(frozen=True)

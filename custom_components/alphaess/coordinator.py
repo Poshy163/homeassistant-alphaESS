@@ -84,7 +84,7 @@ _EMPTY_PERIODIC_MESSAGE = (
     "and its schedule settings cannot be determined from this response"
 )
 
-# "No operation permissions" â€” this system is not entitled to the periodic
+# "No operation permissions" — this system is not entitled to the periodic
 # endpoints. Documented as permanent, so it is worth caching rather than
 # retrying. See docs/RETURN_CODES.md in alphaess-openAPI.
 PERIODIC_NOT_ENTITLED = 6017
@@ -235,26 +235,10 @@ class TimeHelper:
     """Helper class for time-related operations."""
 
     @staticmethod
-    def get_rounded_time() -> str:
-        """Get time rounded to next 15-minute interval (HA local time)."""
-        now = dt_util.now()
-
-        if now.minute > 45:
-            rounded_time = now + timedelta(hours=1)
-            rounded_time = rounded_time.replace(minute=0, second=0, microsecond=0)
-        else:
-            rounded_time = now + timedelta(minutes=15 - (now.minute % 15))
-            rounded_time = rounded_time.replace(second=0, microsecond=0)
-
-        return rounded_time.strftime("%H:%M")
-
-    @staticmethod
     def calculate_time_window(time_period_minutes: int) -> tuple[str, str]:
-        """Calculate start and end time for a given period."""
+        """Return the next quarter hour (HA local time) and the end of a period starting then."""
         now = dt_util.now()
-        start_time_str = TimeHelper.get_rounded_time()
-        hour, minute = (int(part) for part in start_time_str.split(":"))
-        start_time = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        start_time = now + timedelta(minutes=15 - now.minute % 15)
         end_time = start_time + timedelta(minutes=time_period_minutes)
         return start_time.strftime("%H:%M"), end_time.strftime("%H:%M")
 
@@ -454,11 +438,10 @@ class InverterDataParser:
             data[getattr(AlphaESSNames, f"GridIOL{i}")] = self.dp.safe_get(grid_details, f"pmeterL{i}")
 
         # EV power data
-        for i in range(1, 5):
-            key_map = {1: "One", 2: "Two", 3: "Three", 4: "Four"}
+        for i, connector in enumerate(("One", "Two", "Three", "Four"), 1):
             ev_power = self.dp.safe_get(ev_details, f"ev{i}Power")
             if ev_power is not None:
-                data[getattr(AlphaESSNames, f"ElectricVehiclePower{key_map[i]}")] = ev_power
+                data[getattr(AlphaESSNames, f"ElectricVehiclePower{connector}")] = ev_power
 
         return data
 
@@ -539,7 +522,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             update_interval=effective_interval,
         )
         self.api = client
-        self.hass = hass
         self.data: dict[str, dict[str, Any]] = {}
         # A completed coordinator cycle is published atomically, but normal
         # polling assembles the next cycle in ``self.data`` one inverter at a
@@ -711,13 +693,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         return self.throttle_multiplier
 
     @staticmethod
-    def _describe_call(method, args, kwargs) -> str:
+    def _describe_call(endpoint: str, args, kwargs) -> str:
         """Omit code-bearing arguments even with debug logging enabled."""
-        if getattr(method, "__name__", None) in RAW_UNRECORDED_ARGS:
-            return f"{method.__name__}({REDACTED})"
+        if endpoint in RAW_UNRECORDED_ARGS:
+            return f"{endpoint}({REDACTED})"
         shown = [repr(arg) for arg in args]
         shown += [f"{key}={value!r}" for key, value in kwargs.items()]
-        return f"{getattr(method, '__name__', method)}({', '.join(shown)})"
+        return f"{endpoint}({', '.join(shown)})"
 
     @staticmethod
     def _describe_response(value: Any) -> str:
@@ -835,7 +817,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         tracing = _LOGGER.isEnabledFor(logging.DEBUG)
         endpoint = self._endpoint_name(method)
         private = endpoint in RAW_UNRECORDED_ARGS
-        call = self._describe_call(method, args, kwargs) if tracing else ""
+        call = self._describe_call(endpoint, args, kwargs) if tracing else ""
         async with self._api_request_lock:
             # Recheck the lane inside the lock. A preceding call may have
             # switched this account to the slow pace while we were queued.
@@ -1008,7 +990,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         failure. Reads want the older, softer behaviour: an endpoint this
         account cannot use (6017) or a momentarily unhappy one should leave that
         one value missing, not abort the whole inverter fetch and trip the
-        error backoff. Transport errors still propagate â€” those really do mean
+        error backoff. Transport errors still propagate — those really do mean
         the inverter is unreachable.
         """
         try:
@@ -1024,7 +1006,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 ) from err
             _LOGGER.debug(
                 "%s returned %s; continuing without it",
-                getattr(method, "__name__", method), describe_api_error(err),
+                self._endpoint_name(method), describe_api_error(err),
             )
             return None
 
@@ -1351,8 +1333,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     async def reset_config(self, serial: str) -> None:
         """Reset both legacy backup stores (backup mode only).
 
-        The periodic store cannot be cleared â€” AlphaESS rejects empty period
-        lists â€” so on periodic-governed systems this action raises and the
+        The periodic store cannot be cleared — AlphaESS rejects empty period
+        lists — so on periodic-governed systems this action raises and the
         Reset button reports unavailable instead.
         """
         await self._safe_async_apply_schedule(
@@ -1376,11 +1358,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self.data[serial]["ctrDis"] = 1
             self.async_set_updated_data(self.data)
 
-    async def update_discharge(self, _name: str, serial: str, time_period: int) -> None:
+    async def update_discharge(self, serial: str, time_period: int) -> None:
         """Update discharge configuration for specified time period.
 
         Only slot 1 is written. The buttons used to zero slot 2 as well, which
-        on the periodic store deleted an app-configured second period â€” the
+        on the periodic store deleted an app-configured second period — the
         same class of app-state stomp as issue #269.
         """
         start_time, end_time = self.time_helper.calculate_time_window(time_period)
@@ -1403,7 +1385,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self.data[serial]["ctrDis"] = 1
             self.async_set_updated_data(self.data)
 
-    async def update_charge(self, _name: str, serial: str, time_period: int) -> None:
+    async def update_charge(self, serial: str, time_period: int) -> None:
         """Update charge configuration for specified time period.
 
         Only slot 1 is written; see update_discharge.
@@ -2025,6 +2007,14 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """
         return self.schedule_writes_allowed(serial) and self.is_legacy_backup_active(serial)
 
+    def _clear_schedule_draft(self, serial: str) -> None:
+        """Forget the local entity edits and show the committed schedule."""
+        self._schedule_drafts.pop(serial, None)
+        self._schedule_draft_dirty.pop(serial, None)
+        self._schedule_draft_base_periodic.pop(serial, None)
+        self._schedule_draft_base_legacy.pop(serial, None)
+        self._publish_schedule_view(serial)
+
     def discard_schedule_draft(self, serial: str) -> None:
         """Discard local entity edits and restore the latest remote view."""
         if serial in self._schedule_apply_in_progress:
@@ -2034,11 +2024,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self._schedule_draft_revisions[serial] = (
             self._schedule_draft_revisions.get(serial, 0) + 1
         )
-        self._schedule_drafts.pop(serial, None)
-        self._schedule_draft_dirty.pop(serial, None)
-        self._schedule_draft_base_periodic.pop(serial, None)
-        self._schedule_draft_base_legacy.pop(serial, None)
-        self._publish_schedule_view(serial)
+        self._clear_schedule_draft(serial)
 
     async def async_apply_schedule_draft(self, serial: str) -> None:
         """Apply all dirty entity fields as one read/modify/write transaction."""
@@ -2095,21 +2081,12 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 if not any(
                     current_dirty.get(side) for side in ("charge", "discharge")
                 ):
-                    self._schedule_drafts.pop(serial, None)
-                    self._schedule_draft_dirty.pop(serial, None)
-                    self._schedule_draft_base_periodic.pop(serial, None)
-                    self._schedule_draft_base_legacy.pop(serial, None)
-                    self._publish_schedule_view(serial)
+                    self._clear_schedule_draft(serial)
                     return
-            if serial in self._schedule_drafts:
-                self._rebase_open_schedule_draft(serial)
+            self._rebase_open_schedule_draft(serial)
             self._publish_schedule_view(serial)
             return
-        self._schedule_drafts.pop(serial, None)
-        self._schedule_draft_dirty.pop(serial, None)
-        self._schedule_draft_base_periodic.pop(serial, None)
-        self._schedule_draft_base_legacy.pop(serial, None)
-        self._publish_schedule_view(serial)
+        self._clear_schedule_draft(serial)
 
     async def async_write_charge_config(
         self,
@@ -2351,7 +2328,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                             not in (existing.get("weeks") or ())
                         ):
                             # Retargeting would be accepted, run on other
-                            # weekdays, and do nothing now â€” an inert write of
+                            # weekdays, and do nothing now — an inert write of
                             # exactly the issue #269 kind.
                             raise ScheduleWriteError(
                                 f"The periodic schedule is weekly and {side} period "
@@ -2748,14 +2725,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 "backup endpoints have no power field. Nothing was changed"
             )
 
-        legacy_changes = {
-            side: (
-                {key: value for key, value in changes.items()}
-                if changes
-                else None
-            )
-            for side, changes in (("charge", charge), ("discharge", discharge))
-        }
+        legacy_changes = {"charge": charge, "discharge": discharge}
 
         # Invalidate any poll snapshot that started before this transaction.
         self._mark_schedule_write(serial)
@@ -3023,8 +2993,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         """Share discovery, error handling and full polls across both poll modes."""
-        if self.data is None:
-            self.data = {}
         self._transport_failure = None
         completing = self._startup_units is not None
         local: dict[str, dict] | None = None
@@ -3351,12 +3319,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def diagnostics_data_snapshot(self) -> dict[str, dict[str, Any]]:
         """Return one complete published cycle for a diagnostics download."""
-        source = (
+        return deepcopy(
             self.data
             if self._diagnostics_data_snapshot is None
             else self._diagnostics_data_snapshot
         )
-        return deepcopy(source or {})
 
     def diagnostics_api_snapshot(self) -> dict[str, Any]:
         """Return API pacing metadata from the same completed poll cycle."""
@@ -3536,8 +3503,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         data = self.parser.parse_basic_info(invertor)
 
         # Add EV data if available
-        ev_data = invertor.get("EVData", {})
-        if ev_data:
+        if ev_data := invertor.get("EVData"):
             data.update(self.parser.parse_ev_data(ev_data, invertor))
         elif count := invertor.get("EVCount"):
             # Keep the primary's per-device fields absent. Neither the count
@@ -3546,37 +3512,26 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             data[AlphaESSNames.evcurrentsetting] = self.data_processor.safe_get(invertor.get("EVCurrent"), "currentsetting")
 
         # Add summary data
-        sum_data = invertor.get("SumData", {})
-        if sum_data:
+        if sum_data := invertor.get("SumData"):
             data.update(self.parser.parse_summary_data(sum_data, fallback_currency=self.hass.config.currency))
 
         # Add energy data
-        energy_data = invertor.get("OneDateEnergy", {})
-        if energy_data:
+        if energy_data := invertor.get("OneDateEnergy"):
             data.update(self.parser.parse_energy_data(energy_data))
 
         # Add power data
-        power_data = invertor.get("LastPower", {})
-        if power_data:
+        if power_data := invertor.get("LastPower"):
             data.update(self.parser.parse_power_data(power_data))
-        elif invertor.get("minv") in LOWER_INVERTER_API_CALL_LIST:
-            if (soc := invertor.get("LimitedSOC")) is not None:
-                data[AlphaESSNames.StateOfCharge] = soc
+        elif invertor.get("minv") in LOWER_INVERTER_API_CALL_LIST and invertor.get("LimitedSOC") is not None:
+            data[AlphaESSNames.StateOfCharge] = invertor["LimitedSOC"]
 
         # Schedule configuration (times, cutoffs, enable flags, Charging
         # Range) is owned by _put_schedule_state via the periodic overlay.
         # In legacy backup mode the polled two-slot stores feed the same keys.
-        charge_config = invertor.get("ChargeConfig", {})
-        if charge_config:
-            data.update(self.parser.parse_charge_config(charge_config))
-        discharge_config = invertor.get("DisChargeConfig", {})
-        if discharge_config:
-            data.update(self.parser.parse_discharge_config(discharge_config))
+        # Both are validated together, so neither is present without the other.
+        charge_config, discharge_config = invertor.get("ChargeConfig"), invertor.get("DisChargeConfig")
         if charge_config and discharge_config:
-            bat_high_cap = charge_config.get("batHighCap")
-            bat_use_cap = discharge_config.get("batUseCap")
-            if bat_high_cap is not None and bat_use_cap is not None:
-                data[AlphaESSNames.ChargeRange] = (
-                    f"{bat_use_cap}% - {bat_high_cap}%"
-                )
+            data.update(self.parser.parse_charge_config(charge_config))
+            data.update(self.parser.parse_discharge_config(discharge_config))
+            data[AlphaESSNames.ChargeRange] = f"{discharge_config['batUseCap']}% - {charge_config['batHighCap']}%"
         return data

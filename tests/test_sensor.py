@@ -105,7 +105,7 @@ class TestSensorSetup:
         entry = _entry_for([_inverter_subentry()], coordinator)
 
         await async_setup_entry(mock_hass, entry, add_entities)
-        names = {e._name for e in add_entities.entities}
+        names = {e.name for e in add_entities.entities}
         assert AlphaESSNames.localIP.value in names
 
     async def test_configured_local_sensors_recover_from_offline_setup(self, mock_hass, make_coordinator, add_entities):
@@ -250,13 +250,6 @@ class TestSensorEntity:
         coordinator.last_update_success = True
         assert sensor.available is True
 
-    def test_available_data_none(self, make_coordinator):
-        coordinator = make_coordinator()
-        coordinator.last_update_success = True
-        coordinator.data = None
-        sensor = _make_sensor(coordinator, AlphaESSNames.SolarProduction)
-        assert sensor.available is False
-
     def test_available_serial_missing(self, make_coordinator):
         coordinator = make_coordinator()
         coordinator.last_update_success = True
@@ -324,12 +317,6 @@ class TestSensorEntity:
         coordinator.data = {SERIAL: {}}
         sensor = _make_sensor(coordinator, AlphaESSNames.SolarProduction)
         assert sensor.available is False
-
-    def test_native_value_data_none(self, make_coordinator):
-        coordinator = make_coordinator()
-        coordinator.data = None
-        sensor = _make_sensor(coordinator, AlphaESSNames.SolarProduction)
-        assert sensor.native_value is None
 
     def test_native_value_ev_status_enum(self, make_coordinator):
         coordinator = make_coordinator()
@@ -400,7 +387,7 @@ class TestSensorEntity:
         }
         for key, expected in cases.items():
             sensor = _make_sensor(coordinator, key)
-            if sensor._device_class == SensorDeviceClass.ENUM:
+            if sensor.device_class == SensorDeviceClass.ENUM:
                 assert sensor.translation_key == expected
 
         assert _make_sensor(coordinator, AlphaESSNames.SolarProduction).translation_key is None

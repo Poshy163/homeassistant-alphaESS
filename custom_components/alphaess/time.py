@@ -17,21 +17,6 @@ _LOGGER = logging.getLogger(__name__)
 # Serialize time writes; the AlphaESS API rate-limits config writes.
 PARALLEL_UPDATES = 1
 
-# Coordinator key -> the legacy API field the coordinator writers expect.
-CHARGE_TIME_KEYS = {
-    "charge_timeChaf1": "timeChaf1",
-    "charge_timeChae1": "timeChae1",
-    "charge_timeChaf2": "timeChaf2",
-    "charge_timeChae2": "timeChae2",
-}
-
-DISCHARGE_TIME_KEYS = {
-    "discharge_timeDisf1": "timeDisf1",
-    "discharge_timeDise1": "timeDise1",
-    "discharge_timeDisf2": "timeDisf2",
-    "discharge_timeDise2": "timeDise2",
-}
-
 # Each slot's other half. AlphaESS has no "empty" value: an unused slot is
 # stored as start == end (usually 00:00-00:00), so a slot whose halves match
 # is displayed as unknown rather than as a zero-length midnight window.
@@ -86,11 +71,10 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
                     )
                 )
 
-        if time_entities:
-            async_add_entities(
-                time_entities,
-                config_subentry_id=subentry.subentry_id,
-            )
+        async_add_entities(
+            time_entities,
+            config_subentry_id=subentry.subentry_id,
+        )
 
 
 class AlphaTime(CoordinatorEntity, TimeEntity):
@@ -98,19 +82,12 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
 
     def __init__(self, coordinator, serial, config, description, device_info=None):
         super().__init__(coordinator)
+        self.entity_description = description
         self._coordinator = coordinator
         self._serial = serial
-        self._config = config
-        self._description = description
-        self.key = description.key
         self._coordinator_key = description.coordinator_key
-        self._entity_category = description.entity_category
-        self._icon = description.icon
-        self._name = description.name
-        configure_entity_identity(self, config, serial, self._name, ENTITY_ID_FORMAT)
-
-        if device_info is not None:
-            self._attr_device_info = device_info
+        self._attr_device_info = device_info
+        configure_entity_identity(self, config, serial, description.name, ENTITY_ID_FORMAT)
 
     @property
     def native_value(self) -> time | None:
@@ -126,7 +103,7 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
         "not set", so both halves read as unknown instead of 00:00. A half that
         was explicitly staged keeps showing what was staged: while the other
         half is still being edited the two can match briefly, and blanking the
-        value then reads as a lost edit â€” to a person and to an automation that
+        value then reads as a lost edit — to a person and to an automation that
         writes one half at a time and reads it back.
         """
         data = self._coordinator.data.get(self._serial, {})
@@ -163,16 +140,9 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
         self.async_write_ha_state()
 
         try:
-            if self._coordinator_key in CHARGE_TIME_KEYS:
-                self._coordinator.stage_schedule_change(
-                    self._serial,
-                    charge={CHARGE_TIME_KEYS[self._coordinator_key]: time_str},
-                )
-            elif self._coordinator_key in DISCHARGE_TIME_KEYS:
-                self._coordinator.stage_schedule_change(
-                    self._serial,
-                    discharge={DISCHARGE_TIME_KEYS[self._coordinator_key]: time_str},
-                )
+            # The coordinator key is "<side>_<api field>", e.g. charge_timeChaf1.
+            side, _, field = self._coordinator_key.partition("_")
+            self._coordinator.stage_schedule_change(self._serial, **{side: {field: time_str}})
         except Exception:
             _LOGGER.exception("Failed to stage time for %s, reverting", self._coordinator_key)
             self._attr_native_value = previous_value
@@ -191,15 +161,3 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
             self._coordinator.inverter_cloud_available(self._serial)
             and self._coordinator.can_modify_time_controls(self._serial)
         )
-
-    @property
-    def unique_id(self):
-        return f"{self._config.entry_id}_{self._serial} - {self._name}"
-
-    @property
-    def entity_category(self):
-        return self._entity_category
-
-    @property
-    def icon(self):
-        return self._icon

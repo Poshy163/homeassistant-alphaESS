@@ -44,13 +44,20 @@ async def create_persistent_notification(hass, message, title="Error"):
     )
 
 
+def _outcome(err: HomeAssistantError) -> str:
+    """Describe a write that may already have changed the inverter."""
+    return "has an unknown outcome" if isinstance(err, ScheduleWriteUnknownError) else "was only partly applied"
+
+
+def _wait_message(remaining: float) -> str:
+    """Say how long the rate limit still applies."""
+    minutes, seconds = divmod(remaining, 60)
+    return f"Please wait {int(minutes)} minutes and {int(seconds)} seconds."
+
+
 @discovery_platform
 def async_setup_entry(hass, entry, async_add_entities) -> None:
     coordinator: AlphaESSDataUpdateCoordinator = entry.runtime_data
-
-    full_button_supported_states = {
-        description.key: description for description in SUPPORT_DISCHARGE_AND_CHARGE_BUTTON_DESCRIPTIONS
-    }
 
     for subentry in entry.subentries.values():
         if subentry.subentry_type == SUBENTRY_TYPE_INVERTER:
@@ -65,11 +72,11 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
             inverter_buttons: list[ButtonEntity] = []
 
             if model not in INVERTER_SETTING_BLACKLIST:
-                for description in full_button_supported_states:
+                for description in SUPPORT_DISCHARGE_AND_CHARGE_BUTTON_DESCRIPTIONS:
                     inverter_buttons.append(
                         AlphaESSBatteryButton(
                             coordinator, entry, serial,
-                            full_button_supported_states[description],
+                            description,
                             device_info=inverter_device_info,
                             subentry=subentry,
                         )
@@ -89,44 +96,36 @@ def async_setup_entry(hass, entry, async_add_entities) -> None:
                         )
                     )
 
-            if inverter_buttons:
-                async_add_entities(
-                    inverter_buttons,
-                    config_subentry_id=subentry.subentry_id,
-                )
+            async_add_entities(
+                inverter_buttons,
+                config_subentry_id=subentry.subentry_id,
+            )
 
 
 class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
 
     def __init__(self, coordinator, config, serial, key_supported_states, ev_charger=False, ev_serial=None, extra=False, device_info=None, subentry=None):
         super().__init__(coordinator)
+        self.entity_description = key_supported_states
         self._serial = serial
         self._coordinator = coordinator
         self._name = key_supported_states.name
         self._key = key_supported_states.key
         self._extra = extra
-        self._identity = f"{serial}_{ev_serial}" if extra else serial
-        configure_entity_identity(self, config, self._identity, self._name, ENTITY_ID_FORMAT)
-        schedule_action_keys = {
-            AlphaESSNames.ButtonApplySchedule,
-            AlphaESSNames.ButtonDiscardSchedule,
-            AlphaESSNames.ButtonRechargeConfig,
-        }
-        if not ev_charger and self._key not in schedule_action_keys:
-            self._movement_state = self._name.split()[-1]
-
-        self._icon = key_supported_states.icon
-        self._entity_category = key_supported_states.entity_category
         self._config = config
         self._subentry = subentry
         self._ev_serial = ev_serial
-
-        if self._key not in schedule_action_keys:
-            if not ev_charger:
-                self._time = int(self._name.split()[0])
-
-        if device_info is not None:
-            self._attr_device_info = device_info
+        self._attr_device_info = device_info
+        identity = f"{serial}_{ev_serial}" if extra else serial
+        configure_entity_identity(self, config, identity, self._name, ENTITY_ID_FORMAT)
+        if not ev_charger and self._key not in {
+            AlphaESSNames.ButtonApplySchedule,
+            AlphaESSNames.ButtonDiscardSchedule,
+            AlphaESSNames.ButtonRechargeConfig,
+        }:
+            # The name holds the length and direction, e.g. "15 Minute Discharge".
+            words = self._name.split()
+            self._time, self._movement_state = int(words[0]), words[-1]
 
     @property
     def _notifications_disabled(self) -> bool:
@@ -151,6 +150,11 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
             _LOGGER.debug("No subentry set for button %s - notifications disabled", self._name)
         return True
 
+    async def _notify(self, message: str, title: str) -> None:
+        """Create a notification unless they are disabled for this inverter."""
+        if not self._notifications_disabled:
+            await create_persistent_notification(self.hass, message=message, title=title)
+
     async def async_press(self) -> None:
 
         async def _send_ev_command(action: str, direction: int) -> None:
@@ -160,7 +164,6 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
             as the last poll, and when the status endpoint had failed there was
             no status at all, which used to block every command indefinitely.
             """
-            self._movement_state = None
             try:
                 await self._coordinator.control_ev(self._serial, self._ev_serial, direction)
             except Exception as err:
@@ -168,14 +171,12 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                 failure = "rejected" if api_rejection else "could not send"
                 _LOGGER.error("EV %s command %s for %s: %s",
                               action.lower(), failure, self._serial, err)
-                if not self._notifications_disabled:
-                    await create_persistent_notification(
-                        self.hass,
-                        message=(
-                            f"AlphaESS {failure} the EV charger {action.lower()} command for "
-                            f"{self._serial}: {err}. Check EV Charger Status and try again."
-                        ),
-                        title=f"{self._serial} EV Charger {action} failed")
+                await self._notify(
+                    message=(
+                        f"AlphaESS {failure} the EV charger {action.lower()} command for "
+                        f"{self._serial}: {err}. Check EV Charger Status and try again."
+                    ),
+                    title=f"{self._serial} EV Charger {action} failed")
                 if isinstance(err, HomeAssistantError):
                     raise
                 # A raw AlphaESSApiError surfaces in the frontend as an
@@ -186,11 +187,9 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                 ) from err
 
             _LOGGER.info("EV charger %s command sent for %s", action.lower(), self._serial)
-            if not self._notifications_disabled:
-                await create_persistent_notification(
-                    self.hass,
-                    message=f"EV charger {action.lower()} command sent for {self._serial}.",
-                    title=f"{self._serial} EV Charger")
+            await self._notify(
+                message=f"EV charger {action.lower()} command sent for {self._serial}.",
+                title=f"{self._serial} EV Charger")
 
         if self._key == AlphaESSNames.stopcharging:
             await _send_ev_command("Stop", 0)
@@ -207,102 +206,84 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                 # Part of the change may already be live (backup mode writes
                 # two stores), or the response was lost after the POST. Say
                 # so; a silent log line hides an active schedule.
-                outcome = (
-                    "has an unknown outcome"
-                    if isinstance(err, ScheduleWriteUnknownError)
-                    else "was only partly applied"
-                )
+                outcome = _outcome(err)
                 _LOGGER.error(
                     "Apply Schedule %s for %s: %s", outcome, self._serial, err,
                 )
-                if not self._notifications_disabled:
-                    await create_persistent_notification(
-                        self.hass,
-                        message=(
-                            f"The schedule Apply for {self._serial} {outcome} "
-                            f"and may already be active: {err}. "
-                            "Check the AlphaESS app before retrying."
-                        ),
-                        title=f"{self._serial} Apply outcome uncertain",
-                    )
+                await self._notify(
+                    message=(
+                        f"The schedule Apply for {self._serial} {outcome} "
+                        f"and may already be active: {err}. "
+                        "Check the AlphaESS app before retrying."
+                    ),
+                    title=f"{self._serial} Apply outcome uncertain",
+                )
                 raise
             except Exception as err:
                 _LOGGER.error("Apply Schedule failed for %s: %s", self._serial, err)
-                if not self._notifications_disabled:
-                    await create_persistent_notification(
-                        self.hass,
-                        message=(
-                            f"AlphaESS could not apply the schedule changes for "
-                            f"{self._serial}: {err}"
-                        ),
-                        title=f"{self._serial} Apply failed",
-                    )
-                raise
-            if not self._notifications_disabled:
-                newer_edits = self._coordinator.has_schedule_draft(self._serial)
-                await create_persistent_notification(
-                    self.hass,
+                await self._notify(
                     message=(
-                        f"AlphaESS accepted the submitted schedule changes for "
-                        f"{self._serial}. Newer edits remain pending; select Apply again."
-                        if newer_edits
-                        else f"AlphaESS accepted the schedule changes for {self._serial}."
+                        f"AlphaESS could not apply the schedule changes for "
+                        f"{self._serial}: {err}"
                     ),
-                    title=(
-                        f"{self._serial} Schedule Partly Applied"
-                        if newer_edits
-                        else f"{self._serial} Schedule Accepted"
-                    ),
+                    title=f"{self._serial} Apply failed",
                 )
+                raise
+            newer_edits = self._coordinator.has_schedule_draft(self._serial)
+            await self._notify(
+                message=(
+                    f"AlphaESS accepted the submitted schedule changes for "
+                    f"{self._serial}. Newer edits remain pending; select Apply again."
+                    if newer_edits
+                    else f"AlphaESS accepted the schedule changes for {self._serial}."
+                ),
+                title=(
+                    f"{self._serial} Schedule Partly Applied"
+                    if newer_edits
+                    else f"{self._serial} Schedule Accepted"
+                ),
+            )
             return
 
         if self._key == AlphaESSNames.ButtonDiscardSchedule:
             self._coordinator.discard_schedule_draft(self._serial)
-            if not self._notifications_disabled:
-                await create_persistent_notification(
-                    self.hass,
-                    message=f"Pending schedule changes discarded for {self._serial}.",
-                    title=f"{self._serial} Schedule Restored",
-                )
+            await self._notify(
+                message=f"Pending schedule changes discarded for {self._serial}.",
+                title=f"{self._serial} Schedule Restored",
+            )
             return
 
         last_discharge_update = self._coordinator.last_discharge_update
         last_charge_update = self._coordinator.last_charge_update
         rate_limit = ALPHA_POST_REQUEST_RESTRICTION.total_seconds()
 
-        async def handle_time_restriction(last_update_dict, update_fn, update_key, movement_direction):
+        async def handle_time_restriction(last_update_dict, update_fn, movement_direction):
             now = time_mod.monotonic()
             last_update = last_update_dict.get(self._serial)
             if last_update is None or now - last_update >= rate_limit:
                 last_update_dict[self._serial] = now
                 try:
-                    await update_fn(update_key, self._serial, self._time)
+                    await update_fn(self._serial, self._time)
                 except (SchedulePartialWriteError, ScheduleWriteUnknownError) as err:
                     # Part of the change may already be live, or a lost
                     # response left it indeterminate. Keep the cooldown so an
                     # immediate retry cannot duplicate a potentially live
                     # charge/discharge command.
                     last_update_dict[self._serial] = time_mod.monotonic()
-                    outcome = (
-                        "has an unknown outcome"
-                        if isinstance(err, ScheduleWriteUnknownError)
-                        else "was only partly applied"
-                    )
+                    outcome = _outcome(err)
                     _LOGGER.error(
                         "%s command %s for %s: %s",
                         movement_direction, outcome, self._serial, err,
                     )
-                    if not self._notifications_disabled:
-                        await create_persistent_notification(
-                            self.hass,
-                            message=(
-                                f"The {movement_direction.lower()} command for "
-                                f"{self._serial} {outcome} and may already be "
-                                f"active: {err}. Check the AlphaESS app before "
-                                "retrying."
-                            ),
-                            title=f"{self._serial} {movement_direction} outcome uncertain",
-                        )
+                    await self._notify(
+                        message=(
+                            f"The {movement_direction.lower()} command for "
+                            f"{self._serial} {outcome} and may already be "
+                            f"active: {err}. Check the AlphaESS app before "
+                            "retrying."
+                        ),
+                        title=f"{self._serial} {movement_direction} outcome uncertain",
+                    )
                     raise
                 except Exception as err:
                     # Nothing was applied, so don't make the user sit out the
@@ -310,31 +291,19 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                     last_update_dict[self._serial] = last_update
                     _LOGGER.error("%s command failed for %s: %s",
                                   movement_direction, self._serial, err)
-                    if not self._notifications_disabled:
-                        await create_persistent_notification(
-                            self.hass,
-                            message=f"AlphaESS could not apply the {movement_direction.lower()} command "
-                                    f"for {self._serial}: {err}",
-                            title=f"{self._serial} {movement_direction} failed")
+                    await self._notify(
+                        message=f"AlphaESS could not apply the {movement_direction.lower()} command "
+                                f"for {self._serial}: {err}",
+                        title=f"{self._serial} {movement_direction} failed")
                     raise
                 last_update_dict[self._serial] = time_mod.monotonic()
-                _LOGGER.info("Notifications disabled = %s for %s", self._notifications_disabled, self._serial)
-                if not self._notifications_disabled:
-                    _LOGGER.info("Sending notification for %s %s", self._serial, movement_direction)
-                    await create_persistent_notification(self.hass,
-                                                         message=f"{movement_direction} command sent successfully for {self._serial}.",
-                                                         title=f"{self._serial} {movement_direction}")
+                await self._notify(
+                    message=f"{movement_direction} command sent successfully for {self._serial}.",
+                    title=f"{self._serial} {movement_direction}")
             else:
-                remaining = rate_limit - (now - last_update)
-                minutes, seconds = divmod(remaining, 60)
-                wait_message = (
-                    f"Please wait {int(minutes)} minutes and {int(seconds)} seconds."
-                )
-
-                if not self._notifications_disabled:
-                    await create_persistent_notification(self.hass,
-                                                         message=wait_message,
-                                                         title=f"{self._serial} cannot call {movement_direction}")
+                wait_message = _wait_message(rate_limit - (now - last_update))
+                await self._notify(
+                    message=wait_message, title=f"{self._serial} cannot call {movement_direction}")
                 # No command was sent. Returning silently here reads as
                 # success to the frontend and to automations.
                 raise HomeAssistantError(
@@ -358,64 +327,45 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                     completed = time_mod.monotonic()
                     last_discharge_update[self._serial] = completed
                     last_charge_update[self._serial] = completed
-                    outcome = (
-                        "has an unknown outcome"
-                        if isinstance(err, ScheduleWriteUnknownError)
-                        else "was only partly applied"
-                    )
+                    outcome = _outcome(err)
                     _LOGGER.error("Reset %s for %s: %s", outcome, self._serial, err)
-                    if not self._notifications_disabled:
-                        await create_persistent_notification(
-                            self.hass,
-                            message=(
-                                f"The reset for {self._serial} {outcome}: {err}. "
-                                "Some settings may already have changed; check the "
-                                "AlphaESS app before retrying."
-                            ),
-                            title=f"{self._serial} Reset outcome uncertain",
-                        )
+                    await self._notify(
+                        message=(
+                            f"The reset for {self._serial} {outcome}: {err}. "
+                            "Some settings may already have changed; check the "
+                            "AlphaESS app before retrying."
+                        ),
+                        title=f"{self._serial} Reset outcome uncertain",
+                    )
                     raise
                 except Exception as err:
                     last_charge_update[self._serial] = previous_charge
                     last_discharge_update[self._serial] = previous_discharge
                     _LOGGER.error("Reset failed for %s: %s", self._serial, err)
-                    if not self._notifications_disabled:
-                        await create_persistent_notification(
-                            self.hass,
-                            message=f"AlphaESS could not fully reset {self._serial}: {err}",
-                            title=f"{self._serial} Reset failed")
+                    await self._notify(
+                        message=f"AlphaESS could not fully reset {self._serial}: {err}",
+                        title=f"{self._serial} Reset failed")
                     raise
                 completed = time_mod.monotonic()
                 last_discharge_update[self._serial] = completed
                 last_charge_update[self._serial] = completed
-                if not self._notifications_disabled:
-                    await create_persistent_notification(self.hass,
-                                                         message=f"Charge and discharge configuration reset for {self._serial}.",
-                                                         title=f"{self._serial} Reset")
+                await self._notify(
+                    message=f"Charge and discharge configuration reset for {self._serial}.",
+                    title=f"{self._serial} Reset")
             else:
                 # Reset button is throttled - show the wait and fail the press
                 last_update = max(d.get(self._serial) or 0 for d in (last_charge_update, last_discharge_update))
-                wait_message = "Please wait before resetting again."
-                if last_update:
-                    remaining = rate_limit - (now - last_update)
-                    minutes, seconds = divmod(remaining, 60)
-                    wait_message = (
-                        f"Please wait {int(minutes)} minutes and {int(seconds)} seconds."
-                    )
-                    if not self._notifications_disabled:
-                        await create_persistent_notification(self.hass,
-                                                             message=wait_message,
-                                                             title=f"{self._serial} cannot reset yet")
+                wait_message = _wait_message(rate_limit - (now - last_update))
+                await self._notify(message=wait_message, title=f"{self._serial} cannot reset yet")
                 raise HomeAssistantError(
                     f"The reset for {self._serial} is rate limited. {wait_message}"
                 )
         elif self._movement_state == "Discharge":
-            await handle_time_restriction(last_discharge_update,
-                                          self._coordinator.update_discharge, "batUseCap",
+            await handle_time_restriction(last_discharge_update, self._coordinator.update_discharge,
                                           self._movement_state)
         elif self._movement_state == "Charge":
             await handle_time_restriction(last_charge_update, self._coordinator.update_charge,
-                                          "batHighCap", self._movement_state)
+                                          self._movement_state)
 
     @property
     def available(self) -> bool:
@@ -457,15 +407,3 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
             self._coordinator.inverter_cloud_available(self._serial)
             and self._coordinator.can_modify_time_controls(self._serial)
         )
-
-    @property
-    def unique_id(self):
-        return f"{self._config.entry_id}_{self._identity} - {self._name}"
-
-    @property
-    def entity_category(self):
-        return self._entity_category
-
-    @property
-    def icon(self):
-        return self._icon

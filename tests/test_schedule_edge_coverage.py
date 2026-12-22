@@ -498,7 +498,7 @@ class TestDraftIsolation:
         )
         mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
 
-        await coordinator.update_charge("timed", SERIAL, 15)
+        await coordinator.update_charge(SERIAL, 15)
 
         periodic_write = mock_api.setTimeChargeBySn.await_args.kwargs
         assert periodic_write["chargeTimeList"][0]["beginTime"] == "10:00"
