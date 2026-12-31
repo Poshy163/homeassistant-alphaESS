@@ -123,7 +123,6 @@ def make_coordinator(mock_hass, mock_api):
         # explicitly sets it.
         coordinator.throttle_multiplier = 0.0
         coordinator.async_request_refresh = AsyncMock()
-        coordinator.async_set_updated_data = MagicMock()
         return coordinator
 
     return _make

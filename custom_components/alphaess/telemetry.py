@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from math import isfinite
+from sys import float_info
 from typing import Any
 
 from homeassistant.components.binary_sensor import (
@@ -24,11 +25,12 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory, UnitOfPower
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import CONTROL_PROFILES, EV_CHARGER_STATE_KEYS, LOWER_INVERTER_API_CALL_LIST
 from .coordinator import PERIODIC_READ_UNKNOWN, AlphaESSDataUpdateCoordinator
+from .energy import LAST_DAILY_UPDATE, LAST_SUMMARY_UPDATE, daily_energy_issues
 from .entity import configure_entity_identity
 from .enums import AlphaESSNames as N
 
@@ -64,8 +66,18 @@ _POWER_SENSORS = (
         device_class=SensorDeviceClass.ENUM, options=["charging", "discharging", "idle"],
     ),
 )
+_STORED_ENERGY = SensorEntityDescription(
+    key="estimated_stored_energy", name="Estimated Stored Energy",
+    device_class=SensorDeviceClass.ENERGY_STORAGE, state_class=SensorStateClass.MEASUREMENT,
+    native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR, suggested_display_precision=2,
+)
+_UPDATE_TIMES = {
+    "last_successful_power_update": "Last Successful Power Update",
+    "last_successful_daily_energy_update": LAST_DAILY_UPDATE,
+    "last_successful_summary_update": LAST_SUMMARY_UPDATE,
+}
 _DIAGNOSTIC_SENSORS = (
-    _diagnostic("last_successful_power_update", SensorDeviceClass.TIMESTAMP),
+    *(_diagnostic(key, SensorDeviceClass.TIMESTAMP) for key in _UPDATE_TIMES),
     _diagnostic("configured_battery_control_profile", SensorDeviceClass.ENUM, options=CONTROL_PROFILES),
     _diagnostic(
         "schedule_data_source", SensorDeviceClass.ENUM,
@@ -117,6 +129,21 @@ def _power(data: dict, source: N) -> float | None:
     return value
 
 
+def _stored_energy(data: dict) -> float | None:
+    """Estimate stored kWh from the site's usable capacity and fresh battery level."""
+    capacity = data.get(N.surplusCobat)
+    level = N.StateOfCharge if data.get("Model") in LOWER_INVERTER_API_CALL_LIST else N.BatterySOC
+    soc = data.get(level)
+    if (
+        data.get("Telemetry Stale") is not False
+        or type(capacity) not in (float, int) or not 0 < capacity <= float_info.max
+        or type(soc) not in (float, int) or not 0 <= soc <= 100
+    ):
+        return None
+    # The reported capacity already includes AlphaESS's usable percentage.
+    return capacity * (soc / 100)
+
+
 def _schedule_value(coordinator: AlphaESSDataUpdateCoordinator, serial: str, key: str) -> int | str | None:
     """Read the committed periodic resource, including periods beyond the two editable slots."""
     diagnostics = coordinator.schedule_diagnostics(serial)
@@ -148,6 +175,7 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
         self._key = description.key
         self._name = description.name
         self._serial = serial
+        self._entry = entry
         self._ev_serial = ev_serial
         self._attr_device_info = device_info
         identity = f"{serial}_{ev_serial}" if ev_serial else serial
@@ -175,8 +203,8 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
             return coordinator.last_update_success and data.get("Inverter Cloud Connectivity")
         if key == "telemetry_stale":
             return not coordinator.last_update_success or data.get("Telemetry Stale")
-        if key == "last_successful_power_update":
-            timestamp = data.get("Last Successful Power Update")
+        if key in _UPDATE_TIMES:
+            timestamp = data.get(_UPDATE_TIMES[key])
             return timestamp if isinstance(timestamp, datetime) and timestamp.tzinfo is not None else None
         if key == "configured_battery_control_profile":
             profile = coordinator.control_profile(serial)
@@ -198,6 +226,8 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
             if key == "ev_charging":
                 return code == 3
             return code == 9
+        if key == "estimated_stored_energy":
+            return _stored_energy(data)
         if key in _DIRECTIONS:
             source, sign = _DIRECTIONS[key]
             watts = _power(data, source)
@@ -229,11 +259,24 @@ class TelemetryBinarySensor(_TelemetryEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         return self._read_value()
 
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None] | None:
+        """Keep explanations visible even when HA omits an unavailable entity's attributes."""
+        if self._key != "inverter_cloud_connectivity" or self._serial not in self.coordinator.data:
+            return None
+        issues = daily_energy_issues(
+            self._entry, self._serial, self.coordinator.data[self._serial], online=self.is_on is True,
+        )
+        return {
+            **self.coordinator.control_diagnostics(self._serial),
+            **{f"{key}_status": reason or "available" for key, reason in issues.items()},
+        }
+
 
 def inverter_sensors(coordinator, entry, serial, device_info) -> list[TelemetrySensor]:
     """Build the sensors supported by this model."""
     limited = coordinator.data[serial].get("Model") in LOWER_INVERTER_API_CALL_LIST
-    descriptions = _DIAGNOSTIC_SENSORS if limited else _POWER_SENSORS + _DIAGNOSTIC_SENSORS
+    descriptions = (() if limited else _POWER_SENSORS) + (_STORED_ENERGY,) + _DIAGNOSTIC_SENSORS
     return [TelemetrySensor(coordinator, entry, serial, device_info, d) for d in descriptions]
 
 

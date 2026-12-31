@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import logging
 import time
 from contextlib import asynccontextmanager
 from email.utils import parsedate_to_datetime
@@ -13,6 +14,8 @@ from homeassistant.util import dt as dt_util
 from yarl import URL
 
 from alphaess.alphaess import BASEURL, RETURN_CODES, UNDOCUMENTED_RETURN_CODES, AlphaESSApiError, alphaess
+
+_LOGGER = logging.getLogger(__name__)
 
 CLOUD_TIMEOUT = 15
 LOCAL_TIMEOUT = 5
@@ -26,6 +29,23 @@ SECRET_FIELDS = frozenset({
 })
 
 
+def systems_by_serial(value: object) -> dict[str, dict[str, Any]] | None:
+    """Validate the entire inventory before adding or retiring any inverter."""
+    if not isinstance(value, list):
+        return None
+    systems = {}
+    for row in value:
+        serial = row.get("sysSn") if isinstance(row, dict) else None
+        if not isinstance(serial, str) or not serial or serial != serial.strip():
+            return None
+        # Preserve discovery order for migrated IPs and the last row's metadata
+        # for each serial, just as a normal poll does.
+        systems[serial] = dict(row)
+    if len(systems) != len(value):
+        _LOGGER.warning("getESSList returned duplicate system serials")
+    return systems  # An empty account is authoritative.
+
+
 @asynccontextmanager
 async def _cloud_request():
     """Bound a request, and report a silent timeout or unreadable reply as a failed request."""
@@ -36,8 +56,9 @@ async def _cloud_request():
         raise  # Certificate errors are also ValueErrors.
     except TimeoutError:
         raise TimeoutError(f"no reply within {CLOUD_TIMEOUT}s") from None
-    except (AttributeError, KeyError, ValueError) as err:
-        # The library does not expect an empty or invalid body on an HTTP 200.
+    except (AttributeError, KeyError, ValueError, UnboundLocalError) as err:
+        # In 0.0.21 both api_get and api_post reference an unassigned
+        # json_response on HTTP 204, before we can inspect the envelope.
         raise aiohttp.ClientError(f"unreadable reply ({type(err).__name__})") from err
 
 

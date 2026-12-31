@@ -135,6 +135,7 @@
       "grid_export_power": {"name": "Grid export power"},
       "battery_charging_power": {"name": "Battery charging power"},
       "battery_discharging_power": {"name": "Battery discharging power"},
+      "estimated_stored_energy": {"name": "Estimated stored energy"},
       "battery_operating_state": {
         "name": "Battery operating state",
         "state": {
@@ -144,6 +145,8 @@
         }
       },
       "last_successful_power_update": {"name": "Last successful power update"},
+      "last_successful_daily_energy_update": {"name": "Last successful daily energy update"},
+      "last_successful_summary_update": {"name": "Last successful summary update"},
       "configured_battery_control_profile": {
         "name": "Configured battery control profile",
         "state": {
@@ -346,7 +349,87 @@
     "binary_sensor": {
       "battery_charging": {"name": "Battery charging"},
       "battery_discharging": {"name": "Battery discharging"},
-      "inverter_cloud_connectivity": {"name": "Inverter cloud connectivity"},
+      "inverter_cloud_connectivity": {
+        "name": "Inverter cloud connectivity",
+        "state_attributes": {
+          "control_profile": {
+            "name": "Configured battery controls",
+            "state": {
+              "automatic": "Automatic",
+              "price_based": "Price-Based Control",
+              "self_consumption_plus": "Self-Consumption Plus",
+              "self_consumption_reserve": "Self-Consumption backup reserve",
+              "legacy_schedule_on_null": "Legacy two-slot scheduling when periodic data is empty"
+            }
+          },
+          "schedule_status": {
+            "name": "Timed schedules",
+            "state": {
+              "starting": "Reading inverter settings",
+              "not_configured": "Inverter setup incomplete",
+              "cloud_unavailable": "Inverter cloud connection unavailable",
+              "read_only_profile": "Read-only profile. Manage timers in the AlphaESS app",
+              "reserve_only_profile": "This profile allows reserve changes only",
+              "draft_source_changed": "Schedule source changed. Discard the draft before editing",
+              "write_permission_denied": "AlphaESS denied schedule changes",
+              "ready": "Periodic schedule available for editing",
+              "legacy_ready": "Legacy schedule available without power settings",
+              "legacy_settings_incomplete": "Waiting for both legacy schedules",
+              "no_schedule_data": "AlphaESS returned no periodic schedule",
+              "schedule_not_verified": "Waiting for a valid schedule"
+            }
+          },
+          "backup_reserve_status": {
+            "name": "Backup reserve",
+            "state": {
+              "starting": "Reading inverter settings",
+              "not_configured": "Inverter setup incomplete",
+              "cloud_unavailable": "Inverter cloud connection unavailable",
+              "read_only_profile": "Read-only profile. Manage reserve in the AlphaESS app",
+              "timed_schedule_profile": "This profile allows timed schedules only",
+              "timers_enabled_or_unconfirmed": "Timers are enabled or their status is unconfirmed",
+              "reserve_not_verified": "Waiting for verified reserve settings",
+              "ready": "Reserve available for editing"
+            }
+          },
+          "solar_to_battery_status": {
+            "name": "Solar to battery",
+            "state": {
+              "starting": "Waiting for the first daily energy reading",
+              "daily_request_failed": "Daily energy request failed",
+              "available": "Available",
+              "cloud_unavailable": "Inverter cloud connection unavailable",
+              "missing_or_invalid_source_date": "Missing or invalid daily energy date",
+              "missing_or_invalid_counter": "Missing or invalid battery charge or grid charge",
+              "grid_charge_exceeds_battery_charge": "Grid charge exceeds total battery charge"
+            }
+          },
+          "solar_to_load_status": {
+            "name": "Solar to load",
+            "state": {
+              "starting": "Waiting for the first daily energy reading",
+              "daily_request_failed": "Daily energy request failed",
+              "available": "Available",
+              "unsupported_model": "Solar to load is unavailable on this inverter model",
+              "cloud_unavailable": "Inverter cloud connection unavailable",
+              "missing_or_invalid_source_date": "Missing or invalid daily energy date",
+              "missing_or_invalid_counter": "Missing or invalid generation or feed-in",
+              "feed_in_exceeds_generation": "Feed-in exceeds solar generation"
+            }
+          },
+          "today_income_status": {
+            "name": "Today's income",
+            "state": {
+              "starting": "Waiting for the first summary",
+              "awaiting_summary": "Waiting for the new day's summary",
+              "summary_request_failed": "Summary request failed",
+              "available": "Available",
+              "cloud_unavailable": "Inverter cloud connection unavailable",
+              "missing_or_invalid_income": "AlphaESS did not report a valid income value"
+            }
+          }
+        }
+      },
       "telemetry_stale": {"name": "Telemetry stale"},
       "pending_schedule_changes": {"name": "Pending schedule changes"},
       "ev_connected": {"name": "EV connected"},

@@ -226,33 +226,41 @@ export_raw_snapshot:
   description: >
     Returns the last response the integration received from every AlphaESS
     OpenAPI endpoint it uses, per system, together with the parsed data,
-    the schedule state and the coordinator's pacing. Nothing is requested
-    from AlphaESS: this is what Home Assistant already holds. Serial
+    the schedule state and the coordinator's pacing. Home Assistant uses
+    its existing data without contacting AlphaESS. Serial
     numbers are replaced by inverter_N / ev_charger_N everywhere they
     appear (the same numbering as the diagnostics download), and
     credentials, register keys, wifi details and the local dongle serial are
-    redacted, so the response can be attached to an issue. With one AlphaESS
-    entry configured no field is needed; with more, pass a serial, a config
-    entry or a device to choose one.
+    redacted, so the response can be attached to an issue. Leave all fields
+    blank if only one AlphaESS entry is loaded. Otherwise choose one device,
+    config entry or inverter serial. The export covers the entire entry.
   fields:
-    serial:
-      name: Serial
-      description: The serial of one system managed by the entry to export.
-      required: false
-      example: AA123456789
-      selector:
-        text:
-    config_entry_id:
-      name: Config entry
-      description: The AlphaESS entry to export. Optional when only one is configured.
-      required: false
-      selector:
-        config_entry:
-          integration: alphaess
     device_id:
       name: Device
-      description: An AlphaESS inverter or EV charger device belonging to the entry to export.
+      description: Choose an inverter or EV charger. Clear this field to use another selector.
       required: false
       selector:
         device:
           integration: alphaess
+    config_entry_id:
+      name: Config entry
+      description: Choose the AlphaESS entry or leave this blank to enter a serial.
+      required: false
+      visible:
+        field: device_id
+        operator: not_exists
+      selector:
+        config_entry:
+          integration: alphaess
+    serial:
+      name: Serial
+      description: The serial of one inverter managed by the entry to export.
+      required: false
+      example: AA123456789
+      visible:
+        - field: device_id
+          operator: not_exists
+        - field: config_entry_id
+          operator: not_exists
+      selector:
+        text:

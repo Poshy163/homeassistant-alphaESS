@@ -138,6 +138,24 @@ async def test_currency_and_topology_change_together_use_one_full_discovery(nati
     await hass.async_block_till_done()
 
 
+async def test_logger_registry_error_does_not_block_new_entities(native_registry, make_coordinator, caplog):
+    hass, entries = native_registry
+    entry = _entry("account", [_inverter()])
+    entries[entry.entry_id] = entry
+    co = entry.runtime_data = make_coordinator(entry=entry)
+    co.data = {SERIAL: {"Model": "SMILE5-INV"}}
+    _register(hass, entry, "inverter", build_inverter_device_info(SERIAL, co.data[SERIAL]))
+    async_watch_topology(hass, entry)
+    added = MagicMock()
+    co.discovery_callbacks.append((added, None))
+    co.data[SERIAL].update({N.localIP: "192.0.2.1", N.deviceStatus: 1})
+    with patch.object(dr.DeviceRegistry, "async_update_device", side_effect=ValueError("invalid metadata")):
+        co.async_update_listeners()
+    added.assert_called_once()
+    assert "Could not update AlphaESS logger metadata" in caplog.text
+    await hass.async_block_till_done()
+
+
 async def test_multiple_chargers_discovered_after_first_refresh(native_registry, make_coordinator, mock_api):
     hass, entries = native_registry
     entry = _entry("account", [_inverter()])

@@ -9,11 +9,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.redact import async_redact_data
 
 from .client import SECRET_FIELDS
-from .coordinator import AlphaESSDataUpdateCoordinator
-from .energy import ENERGY_CYCLES
+from .coordinator import PERIODIC_WRITE_GUARDS, AlphaESSDataUpdateCoordinator
+from .energy import ENERGY_CYCLES, INCOME_CYCLES, daily_energy_issues
 from .enums import AlphaESSNames
 
-TO_REDACT_CONFIG = SECRET_FIELDS | {"_migrated_ip", "ip_address", ENERGY_CYCLES}
+TO_REDACT_CONFIG = SECRET_FIELDS | {"_migrated_ip", "ip_address", ENERGY_CYCLES, INCOME_CYCLES, PERIODIC_WRITE_GUARDS}
 
 # AlphaESSNames is a str-mixin enum, so members hash/compare as their values
 # and can be used directly alongside plain string keys.
@@ -30,6 +30,20 @@ TO_REDACT_DATA = {
     AlphaESSNames.wifiGateway,
     AlphaESSNames.evchargersn,
 }
+
+
+def _energy_diagnostics(entry: ConfigEntry, serial: str, values: dict, *, online: bool) -> dict[str, Any]:
+    """Explain missing readings using the same dated counters as the sensors."""
+    issues = daily_energy_issues(entry, serial, values, online=online)
+    return {
+        "source_date": values.get(AlphaESSNames.DailyEnergyDate),
+        "battery_charge_kwh": values.get(AlphaESSNames.DailyBatteryCharge),
+        "grid_charge_kwh": values.get(AlphaESSNames.DailyGridCharge),
+        "pv_generation_kwh": values.get(AlphaESSNames.DailyPvGeneration),
+        "feed_in_kwh": values.get(AlphaESSNames.DailyFeedIn),
+        **{f"{key}_unavailable_reason": reason for key, reason in issues.items()},
+        "today_income_reported": values.get(AlphaESSNames.TodayIncome) is not None,
+    }
 
 
 async def async_get_config_entry_diagnostics(
@@ -97,5 +111,12 @@ async def async_get_config_entry_diagnostics(
         },
         "schedule": schedule,
         "schedule_live": schedule_live,
+        "daily_energy": {
+            f"inverter_{idx + 1}": _energy_diagnostics(
+                entry, serial, values,
+                online=coordinator.last_update_success and values.get("Inverter Cloud Connectivity", True),
+            )
+            for idx, (serial, values) in enumerate(data_snapshot.items())
+        },
         "data": inverters,
     }

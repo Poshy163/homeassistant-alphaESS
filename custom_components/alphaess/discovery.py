@@ -1,11 +1,13 @@
 """Add devices and entities when a later poll supplies missing capabilities."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
@@ -17,6 +19,7 @@ if TYPE_CHECKING:
     from . import AlphaESSConfigEntry
     from .coordinator import AlphaESSDataUpdateCoordinator
 
+_LOGGER = logging.getLogger(__name__)
 _CONNECTORS = (N.ElectricVehiclePowerOne, N.ElectricVehiclePowerTwo, N.ElectricVehiclePowerThree, N.ElectricVehiclePowerFour)
 _PRIMARY_ENTITIES = {
     "button": (N.startcharging, N.stopcharging),
@@ -91,10 +94,13 @@ def async_watch_topology(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> Non
         # Local logger metadata may arrive only after the inverter was added.
         registry = dr.async_get(hass)
         for serial, data in coordinator.data.items():
-            if metadata := logger_metadata(data):
-                device = registry.async_get_device_by_identifier((DOMAIN, serial.upper()), entry.entry_id)
-                if device:
-                    registry.async_update_device(device.id, **metadata)
+            try:
+                if metadata := logger_metadata(data):
+                    device = registry.async_get_device_by_identifier((DOMAIN, serial.upper()), entry.entry_id)
+                    if device:
+                        registry.async_update_device(device.id, **metadata)
+            except (ValueError, HomeAssistantError) as err:
+                _LOGGER.warning("Could not update AlphaESS logger metadata: %s", err)
         for discover_platform, _ in coordinator.discovery_callbacks:
             discover_platform()
         previous = current

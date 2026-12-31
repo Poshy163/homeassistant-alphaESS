@@ -688,6 +688,51 @@ def setup_env(monkeypatch, mock_hass, mock_api):
 
 
 class TestAsyncSetupEntry:
+    @pytest.mark.parametrize("invalid", [{"minv": "missing-serial"}, {"sysSn": f" {SERIAL} "}])
+    async def test_partial_inventory_does_not_consume_migration_settings(self, setup_env, invalid):
+        hass, api = setup_env
+        entry = FakeEntry(options={"_migrated_ip": "192.0.2.1"})
+        api.getESSList.return_value = [{"sysSn": SERIAL}, invalid]
+        with pytest.raises(ConfigEntryNotReady, match="Invalid AlphaESS discovery"):
+            await async_setup_entry(hass, entry)
+        hass.config_entries.async_add_subentry.assert_not_called()
+        hass.config_entries.async_update_entry.assert_not_called()
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    async def test_duplicate_discovery_does_not_interrupt_migration(self, setup_env, interrupted):
+        hass, api = setup_env
+        existing = _inverter_subentry(ip="192.0.2.1")
+        entry = FakeEntry(
+            options={
+                "_migrated_ip": "192.0.2.1",
+                "_needs_device_cleanup": True,
+                "_needs_entity_id_migration": True,
+            },
+            subentries={existing.subentry_id: existing} if interrupted else {},
+        )
+        current = {"sysSn": SERIAL, "minv": "SMILE5-INV"}
+        other = {"sysSn": "AL456", "minv": "second"}
+        # The cloud may return a different order on retry.
+        api.getESSList.return_value = [other, current] if interrupted else [
+            {"sysSn": SERIAL, "minv": "stale"}, current, other,
+        ]
+
+        def add_subentry(config, subentry):
+            assert all(sub.unique_id != subentry.unique_id for sub in config.subentries.values())
+            config.subentries[subentry.subentry_id] = subentry
+
+        hass.config_entries.async_add_subentry.side_effect = add_subentry
+        assert await async_setup_entry(hass, entry)
+        assert [
+            (sub.data[CONF_SERIAL_NUMBER], sub.data[CONF_INVERTER_MODEL], sub.data[CONF_IP_ADDRESS])
+            for sub in entry.subentries.values()
+        ] == [
+            (SERIAL, "SMILE5-INV", "192.0.2.1"), ("AL456", "second", ""),
+        ]
+        assert entry.runtime_data.set_prefetched_ess_list.call_args.args[0] == (
+            [other, current] if interrupted else [current, other]
+        )
+
     async def test_basic_setup(self, setup_env, monkeypatch):
         monkeypatch.setattr(init_mod, "monotonic", MagicMock(side_effect=[10.0, 10.36]))
         mock_hass, mock_api = setup_env
@@ -843,7 +888,6 @@ class TestAsyncSetupEntry:
         )
         mock_api.getESSList.return_value = [
             {"sysSn": SERIAL, "minv": "SMILE5-INV"},
-            {"minv": "ignored-no-serial"},
         ]
         mock_hass.config_entries.async_add_subentry.side_effect = (
             lambda config, subentry: config.subentries.update({subentry.subentry_id: subentry})
@@ -888,13 +932,14 @@ class TestAsyncSetupEntry:
             subentries={sub.subentry_id: sub},
             options={"_needs_device_cleanup": True},
         )
-        mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
+        mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}, {"sysSn": "AL456"}]
         migration = MagicMock(return_value=False)
         monkeypatch.setattr(init_mod, "_migrate_devices_to_subentries", migration)
 
         assert await async_setup_entry(mock_hass, entry) is True
 
         migration.assert_called_once_with(mock_hass, entry)
+        mock_hass.config_entries.async_add_subentry.assert_not_called()
         assert entry.options["_needs_device_cleanup"] is True
         assert all("options" not in call.kwargs for call in mock_hass.config_entries.async_update_entry.call_args_list)
 

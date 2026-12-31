@@ -27,6 +27,7 @@ def _clock_for(coordinator, monkeypatch):
     _, clock = _with_clock(coordinator, monkeypatch)
     epoch = datetime(2026, 12, 16, tzinfo=UTC)
     monkeypatch.setattr(module.dt_util, "utcnow", lambda: epoch + timedelta(seconds=clock.now))
+    monkeypatch.setattr(module.dt_util, "now", lambda zone=None: module.dt_util.utcnow().astimezone(zone or UTC))
     return clock
 
 
@@ -191,3 +192,66 @@ async def test_unexpected_totals_failure_does_not_block_other_systems(make_coord
     data = await make_coordinator()._async_update_data()
     assert data[SERIAL][STALE] and not data[SERIAL][CLOUD]
     assert data[SERIAL2][N.BatterySOC] == 50 and data[SERIAL2][CLOUD]
+
+
+@pytest.mark.parametrize("outage", ["discovery", "last_sibling"])
+async def test_outage_clears_an_existing_sibling_retry_deadline(make_coordinator, mock_api, outage):
+    """An inverter already skipped at the start of the outage must also recover."""
+    _configure_success_api(mock_api)
+    mock_api.getESSList.return_value.append({"sysSn": SERIAL2, "minv": "SMILE5-INV"})
+    mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
+    mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
+    co = make_coordinator(ip_map={SERIAL: "192.0.2.1"})
+    await co.async_refresh()
+    methods = (mock_api.getLastPowerData, mock_api.getOneDateEnergyBySn, mock_api.getSumDataForCustomer)
+    for method in methods:
+        method.side_effect = [_api_error(6042), method.return_value] * 3
+    for _ in range(3):
+        await co.async_refresh()
+    assert co._backed_off(SERIAL) and co.inverter_cloud_available(SERIAL2)
+
+    if outage == "discovery":
+        mock_api.getESSList.side_effect = _response_error(503)
+    else:
+        for method in methods:
+            method.side_effect = _api_error(6026)
+    mock_api.async_get_local_data.reset_mock()
+    await co.async_refresh()
+    assert not co.cloud_available and co.data[SERIAL][N.deviceStatus] == 1
+    mock_api.async_get_local_data.assert_awaited_once()
+    assert not co._retry_poll_tick
+
+    mock_api.getESSList.side_effect = None
+    for method in methods:
+        method.side_effect = None
+    mock_api.getLastPowerData.reset_mock()
+    await co.async_refresh()
+    assert {call.args[0] for call in mock_api.getLastPowerData.await_args_list} == {SERIAL, SERIAL2}
+    assert all(co.inverter_cloud_available(sn) for sn in (SERIAL, SERIAL2))
+
+
+@pytest.mark.parametrize("failure", [_api_error(6026), _response_error(503)])
+async def test_fast_outage_retries_full_poll_on_next_tick(make_coordinator, mock_api, failure):
+    """Recover cloud settings on the next tick even with an hourly full interval."""
+    _configure_success_api(mock_api)
+    mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
+    co = make_coordinator(alt=True, scan_seconds=3600, ip_map={SERIAL: "192.0.2.1"})
+    mock_api.async_get_local_data.return_value = {"status": {"devstatus": 1}}
+    await co.async_refresh()
+    mock_api.getLastPowerData.side_effect = failure
+    await co.async_refresh()
+    assert co.inverter_cloud_available(SERIAL) and co.data[SERIAL][STALE]
+    mock_api.async_get_local_data.assert_awaited_once()
+
+    mock_api.getOneDateEnergyBySn.side_effect = failure
+    mock_api.async_get_local_data.return_value = {"device_info": {"sw": "new"}}
+    await co.async_refresh()
+    assert not co.cloud_available and co._last_full_poll is None
+    assert co.data[SERIAL][N.softwareVersion] == "new" and co.data[SERIAL].get(N.deviceStatus) is None
+    assert mock_api.async_get_local_data.await_count == 2
+
+    mock_api.getLastPowerData.side_effect = mock_api.getOneDateEnergyBySn.side_effect = None
+    await co.async_refresh()
+    assert co.inverter_cloud_available(SERIAL) and not co.data[SERIAL][STALE]
+    assert co.data[SERIAL][N.LastPollType] == "full" and co.data[SERIAL][N.TotalLoad] == 5
+    assert mock_api.getESSList.await_count == 2

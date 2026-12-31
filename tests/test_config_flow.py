@@ -87,9 +87,15 @@ class TestValidateInput:
         )
 
     async def test_empty_ess_list(self, mock_hass, mock_client):
-        mock_client.getESSList.return_value = None
+        mock_client.getESSList.return_value = []
         result = await validate_input(mock_hass, USER_INPUT)
         assert result["ess_list"] == []
+
+    @pytest.mark.parametrize("payload", [None, {}, [None], [{"sysSn": 123}], [{"sysSn": " "}], [{"sysSn": "A"}, {}]])
+    async def test_invalid_discovery_does_not_validate_credentials(self, mock_hass, mock_client, payload):
+        mock_client.getESSList.return_value = payload
+        with pytest.raises(CannotConnect):
+            await validate_input(mock_hass, USER_INPUT)
 
     async def test_invalid_auth(self, mock_hass, mock_client):
         mock_client.getESSList.side_effect = _response_error(401)
@@ -146,11 +152,22 @@ class TestUserFlow:
         assert len(subentries) == 1
         assert subentries[0]["data"][CONF_SERIAL_NUMBER] == "AL123"
 
-    async def test_unit_without_serial_skipped(self, mock_hass, mock_client):
-        mock_client.getESSList.return_value = [{"minv": "X"}]
+    async def test_duplicate_serial_creates_one_subentry_with_latest_metadata(self, mock_hass, mock_client):
+        mock_client.getESSList.return_value = [
+            {"sysSn": "AL123", "minv": "old"},
+            {"sysSn": "AL123", "minv": "current"},
+            {"sysSn": "AL456", "minv": "second"},
+        ]
+        result = await _make_flow(mock_hass).async_step_user(dict(USER_INPUT))
+        assert [sub["title"] for sub in result["subentries"]] == ["current (AL123)", "second (AL456)"]
+
+    @pytest.mark.parametrize("invalid", [{"minv": "X"}, {"sysSn": " AL123"}, {"sysSn": "AL123\t"}])
+    async def test_invalid_serial_does_not_create_an_unloadable_entry(self, mock_hass, mock_client, invalid):
+        mock_client.getESSList.return_value = [{"sysSn": "AL456"}, invalid]
         flow = _make_flow(mock_hass)
         result = await flow.async_step_user(dict(USER_INPUT))
-        assert list(result["subentries"]) == []
+        assert result["type"] == "form"
+        assert result["errors"] == {"base": "cannot_connect"}
 
     async def test_cannot_connect_error(self, mock_hass, mock_client):
         mock_client.getESSList.side_effect = aiohttp.ClientConnectorError(

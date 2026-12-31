@@ -20,7 +20,7 @@ from .coordinator import AlphaESSDataUpdateCoordinator
 from .currency import normalize_currency_unit
 from .device import build_inverter_device_info
 from .discovery import charger_devices, discovery_platform, household_on_inverter
-from .energy import RESET_AFTER, reset_time
+from .energy import reset_time, sensor_reset_time
 from .entity import configure_entity_identity
 from .enums import AlphaESSNames
 from .sensorlist import (
@@ -72,37 +72,6 @@ _ENUM_SENSORS = {
     AlphaESSNames.ethernetModule: (ETHERNET_STATUS_KEYS, "link_down", "ethernet_status"),
     AlphaESSNames.fourGModule: (FOUR_G_STATUS_KEYS, "unknown_error", "four_g_status"),
     AlphaESSNames.wifiStatus: (WIFI_STATUS_KEYS, "unknown_error", "wifi_status"),
-}
-
-
-# Sensors whose values are sourced from the cloud summary endpoint
-# (getSumDataForCustomer -> parse_summary_data).
-#
-# Following the Australian server migration this endpoint intermittently returns
-# ``null`` for individual fields (e.g. epvtotal, todayIncome, eselfConsumption,
-# treeNum...). When that happens the coordinator stores the key with a ``None``
-# value, so the entity would otherwise stay "available" while publishing a
-# misleading Unknown/0 reading.
-#
-# For these keys we instead treat a ``None`` value as "data temporarily
-# missing": the entity is reported unavailable, so it can be removed from HA and
-# re-appears automatically once the data flows again. Regions where the data
-# still flows are unaffected - a present value keeps the entity available
-# exactly as before.
-#
-# Note: the daily energy endpoint (getOneDateEnergyBySn -> parse_energy_data)
-# is NOT affected - it always returns populated values - so Charge, Discharge,
-# Solar Production, Solar to Battery, etc. are intentionally left out here.
-AU_MIGRATION_NULLABLE_KEYS = {
-    AlphaESSNames.TotalLoad,
-    AlphaESSNames.Income,
-    AlphaESSNames.Total_Generation,
-    AlphaESSNames.treePlanted,
-    AlphaESSNames.carbonReduction,
-    AlphaESSNames.TodayGeneration,
-    AlphaESSNames.TodayIncome,
-    AlphaESSNames.SelfConsumption,
-    AlphaESSNames.SelfSufficiency,
 }
 
 
@@ -222,12 +191,9 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
     @property
     def last_reset(self):
         """Reset daily totals only when their source date changes."""
-        if self._key not in DATED_TOTALS:
+        if self._key not in DATED_TOTALS and self._key != AlphaESSNames.TodayIncome:
             return None
-        reset = reset_time(self._config, self._serial, self._values.get(AlphaESSNames.DailyEnergyDate))
-        if reset is not None and reset.timestamp() > self._config.data.get(RESET_AFTER, 0):
-            return reset
-        return None
+        return sensor_reset_time(self._config, self._serial, self._key, self._values)
 
     @property
     def available(self) -> bool:
@@ -252,12 +218,12 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
         if self._key in POWER_KEYS or self._key in EV_CONNECTOR_POWER_KEYS:
             return not serial_data.get("Telemetry Stale", False) and serial_data.get(self._key) is not None
 
-        # Local logger readings, and summary sensors from the getSumDataForCustomer
-        # endpoint affected by the AU server migration: a null value means the data
-        # is temporarily missing, so report unavailable, not a misleading Unknown/0.
-        # Where the data still flows (other regions) a present value keeps it
-        # available.
-        if self._key in LOCAL_SENSOR_KEYS or self._key in AU_MIGRATION_NULLABLE_KEYS:
+        # Invalid or missing measurements affect only their own sensor. Zero is valid.
+        if (
+            self._key in LOCAL_SENSOR_KEYS
+            or self.entity_description.state_class is not None
+            or self.entity_description.native_unit_of_measurement is not None
+        ):
             return serial_data.get(self._key) is not None
 
         return self._key in serial_data

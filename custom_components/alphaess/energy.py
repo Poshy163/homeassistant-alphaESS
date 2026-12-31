@@ -2,33 +2,42 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, tzinfo
-from math import isfinite
+from sys import float_info
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_SERIAL_NUMBER, CONF_TIME_ZONE, SUBENTRY_TYPE_INVERTER
+from .const import CONF_SERIAL_NUMBER, CONF_TIME_ZONE, LIMITED_INVERTER_SENSOR_LIST, SUBENTRY_TYPE_INVERTER
+from .enums import AlphaESSNames as N
 
 # Hold only immutable time-zone rules. ZoneInfo must never read a file during
 # entity property evaluation, even when more than eight zones are in use.
 _ZONES: dict[str, tzinfo] = {}
 RESET_AFTER = "_daily_reset_after"
 ENERGY_CYCLES = "_daily_energy_cycles"
+INCOME_RESET_AFTER = "_income_reset_after"
+INCOME_CYCLES = "_income_cycles"
+DAILY_READ_ISSUE = "Daily Energy Read Issue"
+SUMMARY_READ_ISSUE = "Summary Read Issue"
+SUMMARY_DAY = "Summary Request Date"
+LAST_DAILY_UPDATE = "Last Successful Daily Energy Update"
+LAST_SUMMARY_UPDATE = "Last Successful Summary Update"
 
 
 @callback
 def async_prepare_resets(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Do not restart an existing Recorder cycle in the middle of a day.
 
-    This timestamp is persisted once, across reloads and upgrades. When the
-    source reports the next day, Core can safely count from zero.
+    Income gained reset metadata separately from daily energy. Keep each
+    original cutoff so upgrades don't count today's earnings twice or
+    interrupt a previously established energy cycle.
     """
-    if RESET_AFTER not in entry.data:
-        hass.config_entries.async_update_entry(
-            entry, data={**entry.data, RESET_AFTER: dt_util.utcnow().timestamp()}
-        )
+    if RESET_AFTER not in entry.data or INCOME_RESET_AFTER not in entry.data:
+        now = dt_util.utcnow().timestamp()
+        data = {RESET_AFTER: now, INCOME_RESET_AFTER: now, **entry.data}
+        hass.config_entries.async_update_entry(entry, data=data)
 
 
 async def async_load_time_zones(entry: ConfigEntry) -> None:
@@ -55,11 +64,13 @@ def query_date(entry: ConfigEntry | None, serial: str) -> str:
     return dt_util.now(inverter_zone(entry, serial)).date().isoformat()
 
 
-def reset_time(entry: ConfigEntry, serial: str, energy_date: str | None) -> datetime | None:
+def reset_time(
+    entry: ConfigEntry, serial: str, energy_date: str | None, *, cycles_key: str = ENERGY_CYCLES,
+) -> datetime | None:
     """Keep Recorder's reset stable across reloads and time zone changes."""
     try:
         day = date.fromisoformat(energy_date)
-        if cycle := entry.data.get(ENERGY_CYCLES, {}).get(serial):
+        if cycle := entry.data.get(cycles_key, {}).get(serial):
             # A different non-null reset makes Core count the full value again,
             # even when the new timestamp is earlier than the previous one.
             if day.isoformat() < cycle["day"]:
@@ -71,36 +82,74 @@ def reset_time(entry: ConfigEntry, serial: str, energy_date: str | None) -> date
         return None
 
 
+def sensor_reset_time(entry: ConfigEntry, serial: str, key: N, values: dict) -> datetime | None:
+    """Return the Recorder timestamp for a dated total or accepted daily income."""
+    if key == N.TodayIncome:
+        if values.get(key) is None:
+            return None
+        reset = reset_time(entry, serial, values.get(SUMMARY_DAY), cycles_key=INCOME_CYCLES)
+        cutoff = INCOME_RESET_AFTER
+    else:
+        reset = reset_time(entry, serial, values.get(N.DailyEnergyDate))
+        cutoff = RESET_AFTER
+    return reset if reset is not None and reset.timestamp() > entry.data.get(cutoff, 0) else None
+
+
 @callback
-def async_daily_energy(
-    hass: HomeAssistant, entry: ConfigEntry | None, serial: str, requested_day: str, payload: object,
-) -> dict | None:
-    """Reject out-of-order responses before publishing any of their counters."""
-    if not isinstance(payload, dict):
-        return None
-    if entry is None or (source := payload.get("theDate")) is None:
+def async_accept_energy_day(
+    hass: HomeAssistant, entry: ConfigEntry | None, serial: str, requested_day: str, source: str | None,
+    *, cycles_key: str = ENERGY_CYCLES,
+) -> bool:
+    """Validate a response date and record the cycle for usable counters."""
+    if entry is None or source is None:
         # Undated replies can still supply the original non-calendar readings.
         # The dated counters remain unavailable without a valid source date.
-        return payload
-    reset = reset_time(entry, serial, source)
+        return True
+    reset = reset_time(entry, serial, source, cycles_key=cycles_key)
     if reset is None:
-        return None
+        return False
     day = date.fromisoformat(source).isoformat()
     if day > requested_day:
-        return None
-    cycles = entry.data.get(ENERGY_CYCLES, {})
+        return False
+    cycles = entry.data.get(cycles_key, {})
     if cycles.get(serial, {}).get("day") != day:
         # Only persist at rollover, never during a sensor property read. The
         # entry has no update listener, so this does not reload the integration.
         updated = {**cycles, serial: {"day": day, "reset": reset.timestamp()}}
-        hass.config_entries.async_update_entry(entry, data={**entry.data, ENERGY_CYCLES: updated})
-    return payload
+        hass.config_entries.async_update_entry(entry, data={**entry.data, cycles_key: updated})
+    return True
+
+
+def _counter_issue(total: float | None, component: float | None, conflict: str) -> str | None:
+    """Use the same checks for calculated values and their explanations."""
+    if not all(type(x) in (float, int) and 0 <= x <= float_info.max for x in (total, component)):
+        return "missing_or_invalid_counter"
+    return conflict if component > total else None
 
 
 def energy_difference(total: float | None, component: float | None) -> float | None:
     """Inconsistent source counters cannot establish a physical energy flow."""
-    if not all(type(x) in (float, int) and isfinite(x) and x >= 0 for x in (total, component)):
-        return None
-    if component > total:
+    if _counter_issue(total, component, "component_exceeds_total"):
         return None
     return round(total - component, 9)
+
+
+def daily_energy_issues(entry: ConfigEntry, serial: str, values: dict, *, online: bool) -> dict[str, str | None]:
+    """Explain the parsed readings without treating a genuine zero as missing."""
+    offline = None if online else "cloud_unavailable"
+    date_issue = offline or values.get(DAILY_READ_ISSUE)
+    if not date_issue and reset_time(entry, serial, values.get(N.DailyEnergyDate)) is None:
+        date_issue = "missing_or_invalid_source_date"
+    load_issue = "unsupported_model" if values.get("Model") in LIMITED_INVERTER_SENSOR_LIST else date_issue
+    return {
+        "solar_to_battery": date_issue or _counter_issue(
+            values.get(N.DailyBatteryCharge), values.get(N.DailyGridCharge), "grid_charge_exceeds_battery_charge",
+        ),
+        "solar_to_load": offline or load_issue or _counter_issue(
+            values.get(N.DailyPvGeneration), values.get(N.DailyFeedIn), "feed_in_exceeds_generation",
+        ),
+        # Income comes from the summary endpoint, independent of the daily counters.
+        "today_income": offline or values.get(SUMMARY_READ_ISSUE) or (
+            "missing_or_invalid_income" if values.get(N.TodayIncome) is None else None
+        ),
+    }

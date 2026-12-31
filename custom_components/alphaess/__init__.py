@@ -26,7 +26,7 @@ from alphaess.alphaess import AlphaESSApiError
 # import executor job to avoid queuing a second job at peak startup. Core
 # still owns platform setup, entity registration and unload.
 from . import binary_sensor, button, number, sensor, switch, time  # noqa: F401
-from .client import AlphaESSClient, AlphaESSRateLimited
+from .client import AlphaESSClient, AlphaESSRateLimited, systems_by_serial
 from .const import (
     AUTH_FAILURE_CODES,
     CONF_ALT_POLLING_MODE,
@@ -301,10 +301,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
     discovery_error: Exception | None = None
     try:
         discovery_started = monotonic()
-        ess_list = await client.getESSList()
+        discovered = await client.getESSList()
         discovery_completed = monotonic()
-        if not isinstance(ess_list, list) or not all(isinstance(row, dict) for row in ess_list):
+        systems = systems_by_serial(discovered)
+        if systems is None:
             raise ConfigEntryNotReady("Invalid AlphaESS discovery response")
+        ess_list = list(systems.values())
     except AlphaESSApiError as err:
         # The API answered and refused. Bad credentials show up here as a
         # return code rather than an HTTP 401.
@@ -328,8 +330,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
             raise ConfigEntryNotReady(f"AlphaESS cloud API not reachable: {err}") from err
         ess_list, discovery_error = None, err
 
-    # If no subentries exist (e.g. after migration from v1), auto-create them
-    if not _has_inverter_subentries(entry) and ess_list:
+    # A v1 upgrade may have stopped at a duplicate after saving one inverter.
+    # Once setup completes, device cleanup can remain pending on its own.
+    migrating = entry.options.get("_needs_device_cleanup") and entry.options.get("_needs_entity_id_migration")
+    if ess_list and (not _has_inverter_subentries(entry) or migrating):
         migrated_ip = entry.options.get("_migrated_ip", "")
         # Migrate entry-level notification setting to each subentry
         migrated_disable_notif = entry.options.get(
@@ -338,13 +342,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: AlphaESSConfigEntry) -> 
         )
 
         for idx, unit in enumerate(ess_list):
-            serial = unit.get("sysSn")
-            if not serial:
+            serial = unit["sysSn"]
+            if serial in ip_address_map:
                 continue
 
             model = unit.get("minv", "Unknown")
             # Assign migrated IP to the first inverter only
-            ip_for_inverter = migrated_ip if idx == 0 and migrated_ip else ""
+            ip_for_inverter = migrated_ip if idx == 0 and migrated_ip and not ip_address_map else ""
 
             subentry = ConfigSubentry(
                 data={

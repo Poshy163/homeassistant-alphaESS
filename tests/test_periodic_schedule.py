@@ -10,6 +10,7 @@ transaction must fail before any POST is made.
 
 import logging
 from copy import deepcopy
+from datetime import UTC
 
 import pytest
 from alphaess.alphaess import AlphaESSApiError
@@ -346,10 +347,11 @@ class TestQuickButtonSafety:
         mock_api.updateChargeConfigInfo.assert_not_awaited()
 
     async def test_button_refuses_weekly_period_that_does_not_run_today(
-        self, make_coordinator, mock_api
+        self, make_coordinator, mock_api, freezer
     ):
         """Retargeting a period bound to other weekdays would be accepted by
         the API, do nothing now, and reschedule those weekdays instead."""
+        freezer.move_to("2026-12-24T12:07:00Z")
         today = dt_util.now().isoweekday()
         periodic = _weekly_schedule()
         periodic["dischargeTimeList"][0]["weeks"] = [
@@ -358,15 +360,16 @@ class TestQuickButtonSafety:
         coordinator = _seed(make_coordinator(), periodic=periodic, readable=True)
         mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
 
-        with pytest.raises(ScheduleWriteError, match="does not run today"):
+        with pytest.raises(ScheduleWriteError, match="does not run on the scheduled start day"):
             await coordinator.update_discharge(SERIAL, 15)
 
         mock_api.setTimeChargeBySn.assert_not_awaited()
         mock_api.updateDisChargeConfigInfo.assert_not_awaited()
 
     async def test_button_retargets_weekly_period_that_runs_today(
-        self, make_coordinator, mock_api
+        self, make_coordinator, mock_api, freezer
     ):
+        freezer.move_to("2026-12-24T12:07:00Z")
         today = dt_util.now().isoweekday()
         periodic = _weekly_schedule()
         periodic["dischargeTimeList"][0]["weeks"] = [today]
@@ -378,6 +381,21 @@ class TestQuickButtonSafety:
         payload = _periodic_payload(mock_api)
         assert payload["dischargeTimeList"][0]["weeks"] == [today]
         assert payload["dischargeTimeList"][0]["chargePower"] == 1400
+
+    async def test_button_can_retarget_tomorrows_first_period(
+        self, make_coordinator, mock_api, freezer, monkeypatch
+    ):
+        monkeypatch.setattr(dt_util, "DEFAULT_TIME_ZONE", UTC)
+        freezer.move_to("2026-12-24T23:50:00Z")
+        periodic = _weekly_schedule()
+        periodic["dischargeTimeList"][0]["weeks"] = [5]  # Friday only
+        coordinator = _seed(make_coordinator(), periodic=periodic, readable=True)
+        mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
+
+        await coordinator.update_discharge(SERIAL, 15)
+
+        period = _periodic_payload(mock_api)["dischargeTimeList"][0]
+        assert (period["weeks"], period["beginTime"], period["endTime"]) == ([5], "00:00", "00:15")
 
     async def test_button_error_on_missing_first_period_names_a_remedy(
         self, make_coordinator, mock_api

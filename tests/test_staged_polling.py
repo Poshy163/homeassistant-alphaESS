@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import ANY, call
 
@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.alphaess.const import CONF_INVERTER_MODEL, CONF_SERIAL_NUMBER, SUBENTRY_TYPE_INVERTER
 from custom_components.alphaess.coordinator import ScheduleWriteError
+from custom_components.alphaess.energy import async_load_time_zones
 from custom_components.alphaess.enums import AlphaESSNames as N
 from custom_components.alphaess.snapshot import build_raw_snapshot
 
@@ -26,6 +27,7 @@ from .test_coordinator_polling import (
     _periodic_schedule,
     _response_error,
 )
+from .test_site_energy import site
 
 POWER_TIME = "Last Successful Power Update"
 STALE = "Telemetry Stale"
@@ -232,7 +234,8 @@ async def test_channel_failure_expires_only_failed_measurements(make_coordinator
     assert coordinator._finalize_data()[SERIAL][STALE]
 
 
-async def test_storion_reads_history_only_on_full_poll_and_uses_latest_valid_soc(make_coordinator, mock_api):
+async def test_storion_reads_history_only_on_full_poll_and_uses_latest_valid_soc(make_coordinator, mock_api, freezer):
+    freezer.move_to("2026-12-15T13:53:00Z")
     _configure_success_api(mock_api, model="Storion-S5")
     mock_api.getOneDayPowerBySn.return_value = [
         None, {"cbat": True}, {"cbat": 101}, {"cbat": 2, "uploadTime": 333},
@@ -244,12 +247,64 @@ async def test_storion_reads_history_only_on_full_poll_and_uses_latest_valid_soc
     coordinator = make_coordinator(alt=True)
     full = (await coordinator._async_update_data())[SERIAL]
     assert full[N.StateOfCharge] == 0
+    assert full[POWER_TIME].isoformat() == "2026-12-15T13:52:05+00:00"
     assert not full[STALE]
     fast = (await coordinator._async_update_data())[SERIAL]
     assert fast[POWER_TIME] == full[POWER_TIME]
     assert fast[N.StateOfCharge] == 0
     mock_api.getOneDayPowerBySn.assert_awaited_once()
     mock_api.getLastPowerData.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("scan_seconds", "limit_minutes"), [(60, 10), (600, 20)])
+async def test_storion_age_uses_site_time_and_slower_cadence(
+    make_coordinator, mock_api, freezer, scan_seconds, limit_minutes,
+):
+    entry = site("Australia/Adelaide")
+    await async_load_time_zones(entry)
+    coordinator = make_coordinator(entry=entry, scan_seconds=scan_seconds)
+    _configure_success_api(mock_api, model="Storion-S5")
+    mock_api.getOneDayPowerBySn.return_value = [
+        {"cbat": 90, "uploadTime": "2026-12-16 15:00:00"},  # future
+        {"cbat": 15, "uploadTime": "2026-12-16 12:00:00"},
+    ]
+    sample = datetime(2026, 12, 16, 1, 30, tzinfo=UTC)
+    freezer.move_to(sample + timedelta(minutes=limit_minutes))
+    fresh = (await coordinator._async_update_data())[SERIAL]
+    assert fresh[POWER_TIME] == sample and not fresh[STALE]
+    freezer.tick(1)
+    stale = (await coordinator._async_update_data())[SERIAL]
+    assert stale[POWER_TIME] == sample and stale[STALE]
+    mock_api.getOneDayPowerBySn.return_value = None
+    missing = (await coordinator._async_update_data())[SERIAL]
+    assert missing[POWER_TIME] == sample and missing[STALE] and N.StateOfCharge not in missing
+    mock_api.getOneDayPowerBySn.return_value = [{"cbat": 0}]
+    undated = (await coordinator._async_update_data())[SERIAL]
+    assert undated[POWER_TIME] == datetime.now(UTC) and undated[N.StateOfCharge] == 0 and not undated[STALE]
+
+
+async def test_only_valid_readings_establish_connectivity_and_advance_counters(make_coordinator, mock_api, freezer):
+    freezer.move_to("2026-12-16T01:41:00Z")
+    coordinator = make_coordinator(entry=site("UTC"))
+    _configure_success_api(mock_api)
+    mock_api.getOneDateEnergyBySn.return_value = {"status": 0, "theDate": "2026-12-16", "eInput": -1}
+    mock_api.getSumDataForCustomer.return_value = {"status": 1, "eload": False, "moneyType": "USD"}
+    mock_api.getLastPowerData.return_value = {"status": 2, "soc": 101, "pbat": float("nan")}
+    invalid = (await coordinator._async_update_data())[SERIAL]
+    assert not invalid[CLOUD] and invalid[STALE]
+    coordinator.hass.config_entries.async_update_entry.assert_not_called()
+
+    mock_api.getLastPowerData.return_value = {"pgridDetail": {"pmeterL1": -90, "pmeterL2": True}}
+    valid = (await coordinator._async_update_data())[SERIAL]
+    assert valid[CLOUD] and not valid[STALE]
+    assert valid[N.GridIOL1] == -90 and valid[N.GridIOL2] is None
+    coordinator.hass.config_entries.async_update_entry.assert_not_called()
+
+    mock_api.getLastPowerData.return_value = None
+    mock_api.getOneDateEnergyBySn.return_value["eInput"] = 0
+    totals = (await coordinator._async_update_data())[SERIAL]
+    assert totals[CLOUD] and totals[STALE] and totals[N.DailyGridConsumption] == 0
+    coordinator.hass.config_entries.async_update_entry.assert_called_once()
 
 
 async def test_schedule_http_401_propagates_but_optional_server_error_does_not(make_coordinator, mock_api):

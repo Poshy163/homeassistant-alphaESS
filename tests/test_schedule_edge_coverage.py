@@ -3,7 +3,8 @@
 import asyncio
 import logging
 from copy import deepcopy
-from unittest.mock import AsyncMock
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from alphaess.alphaess import AlphaESSApiError
@@ -116,11 +117,13 @@ class TestDraftEdges:
     def test_empty_stage_is_a_noop(self, make_coordinator):
         coordinator = make_coordinator()
         coordinator.data = {SERIAL: {}}
+        listener = MagicMock()
+        coordinator.async_add_listener(listener)
 
         coordinator.stage_schedule_change(SERIAL)
 
         assert not coordinator.has_schedule_draft(SERIAL)
-        coordinator.async_set_updated_data.assert_not_called()
+        listener.assert_not_called()
 
     @pytest.mark.parametrize(
         ("readable", "periodic", "message"),
@@ -487,15 +490,12 @@ class TestDraftIsolation:
     """Pending entity drafts never contaminate immediate remote transactions."""
 
     async def test_pending_soc_does_not_leak_into_timed_charge(
-        self, make_coordinator, mock_api
+        self, make_coordinator, mock_api, freezer
     ):
         periodic = _daily_schedule()
         coordinator = _seed(make_coordinator(), periodic=periodic, readable=True)
         coordinator.stage_schedule_change(SERIAL, charge={"batHighCap": 99})
-        coordinator.time_helper.calculate_time_window = lambda _minutes: (
-            "10:00",
-            "10:15",
-        )
+        freezer.move_to("2026-12-24T09:52:00Z")
         mock_api.getTimeChargeBySn.return_value = deepcopy(periodic)
 
         await coordinator.update_charge(SERIAL, 15)
@@ -1619,7 +1619,7 @@ class TestRemainingWriteGuards:
                     "chargePower1": 2000,
                 },
                 discharge=None,
-                now_window=True,
+                window_start=datetime(2026, 12, 24, 1, tzinfo=UTC),
             )
 
 

@@ -8,8 +8,12 @@ from homeassistant.exceptions import ConfigEntryError
 
 from custom_components.alphaess.energy import (
     ENERGY_CYCLES,
+    INCOME_CYCLES,
+    INCOME_RESET_AFTER,
     RESET_AFTER,
+    SUMMARY_READ_ISSUE,
     async_load_time_zones,
+    async_prepare_resets,
     energy_difference,
     query_date,
     reset_time,
@@ -17,14 +21,96 @@ from custom_components.alphaess.energy import (
 from custom_components.alphaess.enums import AlphaESSNames as N
 from custom_components.alphaess.sensor import DATED_TOTALS, AlphaESSSensor
 from custom_components.alphaess.sensorlist import FULL_SENSOR_DESCRIPTIONS, LOCAL_IP_SYSTEM_SENSORS
+from custom_components.alphaess.telemetry import inverter_binary_sensors
 
 from .conftest import FakeEntry
-from .test_coordinator_polling import SERIAL
+from .test_coordinator_polling import SERIAL, SERIAL2, _configure_success_api
 
 
 def site(zone):
     sub = SimpleNamespace(subentry_type="inverter", data={"serial_number": SERIAL, "time_zone": zone})
     return FakeEntry(subentries={"sub": sub})
+
+
+async def test_income_rollover_supplies_correct_recorder_metadata(make_coordinator, mock_hass, mock_api, freezer):
+    """Upgrade, rollover and signed corrections use HA's TOTAL and last_reset contract."""
+    freezer.move_to("2026-12-31T13:29:00Z")
+    entry = site("Australia/Adelaide")
+    await async_load_time_zones(entry)
+    entry.data[RESET_AFTER] = 1
+    mock_hass.config_entries.async_update_entry.side_effect = lambda entry, data: setattr(entry, "data", data)
+    async_prepare_resets(mock_hass, entry)
+    assert entry.data[RESET_AFTER] == 1
+    cutoff = entry.data[INCOME_RESET_AFTER]
+    _configure_success_api(mock_api)
+    mock_api.getOneDateEnergyBySn.return_value = {"theDate": "2026-12-31", "epv": 12}
+    co = make_coordinator(entry=entry)
+    desc = next(d for d in FULL_SENSOR_DESCRIPTIONS if d.key == N.TodayIncome)
+    sensor = AlphaESSSensor(co, entry, SERIAL, desc, "AUD")
+    assert sensor.state_class == SensorStateClass.TOTAL
+
+    async def poll(value, reset):
+        mock_api.getSumDataForCustomer.return_value = {"todayIncome": value}
+        await co.async_refresh()
+        assert sensor.available and sensor.native_value == value
+        assert sensor.last_reset == reset
+        assert (sensor.state_attributes or {}).get("last_reset") == (reset.isoformat() if reset else None)
+
+    await poll(5, None)  # Mid-cycle upgrade must not count those five dollars again.
+    midnight = datetime(2026, 12, 31, 13, 30, tzinfo=UTC)
+    freezer.move_to(midnight)
+    await poll(0, midnight)
+    assert entry.data[ENERGY_CYCLES][SERIAL]["day"] == "2026-12-31"  # Independent, lagging daily API.
+    assert entry.data[INCOME_CYCLES][SERIAL]["day"] == "2027-01-01"
+    freezer.tick(300)
+    await poll(2, midnight)
+    freezer.tick(300)
+    await poll(-1, midnight)  # Signed, same-day adjustment, not another reset.
+    async_prepare_resets(mock_hass, entry)
+    assert entry.data[INCOME_RESET_AFTER] == cutoff
+
+
+async def test_income_rollover_rejects_carried_amount_and_keeps_cycle_across_reload(
+    make_coordinator, mock_hass, mock_api, freezer,
+):
+    """A failed read, unchanged prior-day summary or timezone edit cannot create another reset."""
+    freezer.move_to("2026-12-31T13:29:00Z")
+    mock_hass.config_entries.async_update_entry.side_effect = lambda entry, data: setattr(entry, "data", data)
+    _configure_success_api(mock_api)
+    desc = next(d for d in FULL_SENSOR_DESCRIPTIONS if d.key == N.TodayIncome)
+
+    async def load(entry):
+        await async_load_time_zones(entry)
+        return AlphaESSSensor(make_coordinator(entry=entry), entry, SERIAL, desc, "AUD")
+
+    entry = site("Australia/Adelaide")
+    sensor = await load(entry)
+
+    async def poll(value):
+        mock_api.getSumDataForCustomer.return_value = {"todayIncome": value, "totalIncome": 20}
+        await sensor.coordinator.async_refresh()
+        assert sensor.coordinator.data[SERIAL][N.Income] == 20
+
+    await poll(5)
+    assert sensor.available
+    freezer.move_to("2026-12-31T13:30:00Z")
+    for value in (None, 5, 5):
+        await poll(value)
+        assert not sensor.available and sensor.last_reset is None
+        assert entry.data[INCOME_CYCLES][SERIAL]["day"] == "2026-12-31"
+    assert sensor.coordinator.data[SERIAL][SUMMARY_READ_ISSUE] == "awaiting_summary"
+    await poll(0.5)
+    midnight = datetime(2026, 12, 31, 13, 30, tzinfo=UTC)
+    assert sensor.last_reset == midnight
+    restored = site("Europe/Berlin")
+    restored.data = dict(entry.data)
+    sensor = await load(restored)
+    await poll(1)
+    assert not sensor.available and sensor.last_reset is None  # Still Dec 31 in Berlin.
+    freezer.move_to("2026-12-31T23:05:00Z")
+    await poll(1)
+    assert sensor.available and sensor.last_reset == midnight
+    assert mock_hass.config_entries.async_update_entry.call_count == 2
 
 
 async def test_both_rollovers_follow_the_inverter_calendar(make_coordinator, freezer):
@@ -123,6 +209,89 @@ async def test_one_reset_per_source_day_across_reloads_and_late_samples(
     assert sensor.available and sensor.last_reset == midnight and sensor.native_value == 0.3
     assert mock_hass.config_entries.async_update_entry.call_count == 2
     assert restored.data[ENERGY_CYCLES][SERIAL]["day"] == "2026-12-17"
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_fast_poll_refreshes_summary_once_at_site_midnight(make_coordinator, mock_hass, mock_api, freezer, timeout):
+    """A failed midnight read must neither leak yesterday's values nor retry every fast tick."""
+    freezer.move_to("2026-12-31T13:29:45Z")
+    entry = site("Australia/Adelaide")
+    await async_load_time_zones(entry)
+    mock_hass.config_entries.async_update_entry.side_effect = lambda entry, data: setattr(entry, "data", data)
+    _configure_success_api(mock_api)
+    mock_api.getOneDateEnergyBySn.return_value = {"theDate": "2026-12-31", "epv": 15}
+    mock_api.getSumDataForCustomer.return_value = {"todayIncome": 5, "epvtoday": 15, "totalIncome": 300}
+    co = make_coordinator(entry=entry, alt=True, scan_seconds=3600)
+    await co.async_refresh()
+    sensors = {
+        d.key: AlphaESSSensor(co, entry, SERIAL, d, "AUD")
+        for d in FULL_SENSOR_DESCRIPTIONS if d.key in {N.TodayIncome, N.TodayGeneration, N.DailyPvGeneration}
+    }
+    cloud = next(e for e in inverter_binary_sensors(co, entry, SERIAL, None) if e._key == "inverter_cloud_connectivity")
+    assert sensors[N.TodayIncome].native_value == 5 and sensors[N.TodayGeneration].native_value == 15
+
+    freezer.move_to("2026-12-31T13:30:00Z")
+    mock_api.getOneDateEnergyBySn.return_value = {"theDate": "2027-01-01", "epv": 0}
+    mock_api.getSumDataForCustomer.return_value = {"todayIncome": 0, "epvtoday": 0, "totalIncome": 300}
+    if timeout:
+        mock_api.getSumDataForCustomer.side_effect = TimeoutError
+    await co.async_refresh()
+    assert co.last_update_success and co.data[SERIAL][N.LastPollType] == "fast" and cloud.is_on
+    assert sensors[N.DailyPvGeneration].available and sensors[N.DailyPvGeneration].native_value == 0
+    assert co.data[SERIAL][N.Income] == 300
+    for key in (N.TodayIncome, N.TodayGeneration):
+        assert sensors[key].available is (not timeout)
+        assert sensors[key].native_value == (None if timeout else 0)
+    assert cloud.extra_state_attributes["today_income_status"] == ("summary_request_failed" if timeout else "available")
+
+    mock_api.getSumDataForCustomer.side_effect = None
+    freezer.move_to("2026-12-31T13:30:15Z")
+    await co.async_refresh()
+    assert mock_api.getSumDataForCustomer.await_count == 2
+    assert sensors[N.TodayIncome].available is (not timeout)
+    freezer.move_to("2026-12-31T14:30:00Z")
+    await co.async_refresh()
+    assert co.data[SERIAL][N.LastPollType] == "full"
+    assert mock_api.getSumDataForCustomer.await_count == 3
+    assert sensors[N.TodayIncome].available and sensors[N.TodayIncome].native_value == 0
+    assert cloud.extra_state_attributes["today_income_status"] == "available"
+
+
+async def test_fast_poll_expires_only_the_sibling_whose_local_day_changed(make_coordinator, mock_api, freezer):
+    """Stale daily counters must not decide whether an undated summary belongs to today."""
+    freezer.move_to("2026-12-31T13:29:45Z")
+    entry = site("Australia/Adelaide")
+    entry.subentries["other"] = SimpleNamespace(
+        subentry_type="inverter", data={"serial_number": SERIAL2, "time_zone": "Europe/Berlin"},
+    )
+    await async_load_time_zones(entry)
+    _configure_success_api(mock_api)
+    mock_api.getESSList.return_value.insert(0, {"sysSn": SERIAL2, "minv": "SMILE5-INV"})
+    mock_api.getOneDateEnergyBySn.return_value = {"theDate": "2026-12-31", "epv": 15}
+    mock_api.getSumDataForCustomer.return_value = {"todayIncome": 5, "epvtoday": 15}
+    co = make_coordinator(entry=entry, alt=True, scan_seconds=3600)
+    await co.async_refresh()
+    cloud = next(e for e in inverter_binary_sensors(co, entry, SERIAL, None) if e._key == "inverter_cloud_connectivity")
+    mock_api.getSumDataForCustomer.reset_mock()
+
+    # Berlin polls first. Adelaide has already crossed midnight but is waiting its turn.
+    freezer.move_to("2026-12-31T13:30:00Z")
+    await co.async_refresh()
+    mock_api.getOneDateEnergyBySn.assert_awaited_with(SERIAL2, "2026-12-31")
+    mock_api.getSumDataForCustomer.assert_not_awaited()
+    assert co.data[SERIAL].get(N.TodayIncome) is None and co.data[SERIAL].get(N.TodayGeneration) is None
+    assert cloud.extra_state_attributes["today_income_status"] == "awaiting_summary"
+    assert co.data[SERIAL2][N.TodayIncome] == 5 and co.data[SERIAL2][N.TodayGeneration] == 15
+
+    freezer.move_to("2026-12-31T13:30:15Z")
+    mock_api.getSumDataForCustomer.return_value = {"todayIncome": 0, "epvtoday": 0}
+    await co.async_refresh()
+    mock_api.getOneDateEnergyBySn.assert_awaited_with(SERIAL, "2027-01-01")
+    assert co.data[SERIAL][N.DailyEnergyDate] == "2026-12-31"
+    mock_api.getSumDataForCustomer.assert_awaited_once_with(SERIAL)
+    assert co.data[SERIAL][N.TodayIncome] == 0 and co.data[SERIAL][N.TodayGeneration] == 0
+    assert cloud.extra_state_attributes["today_income_status"] == "available"
+    assert co.data[SERIAL2][N.TodayIncome] == 5 and co.data[SERIAL2][N.TodayGeneration] == 15
 
 
 @pytest.mark.parametrize("value", [None, True, -1, float("inf"), float("nan"), "1"])

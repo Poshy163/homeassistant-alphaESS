@@ -7,7 +7,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 
 from custom_components.alphaess.device import build_inverter_device_info
 from custom_components.alphaess.diagnostics import async_get_config_entry_diagnostics
-from custom_components.alphaess.energy import ENERGY_CYCLES
+from custom_components.alphaess.energy import ENERGY_CYCLES, INCOME_CYCLES
 from custom_components.alphaess.enums import AlphaESSNames
 
 from .conftest import FakeEntry
@@ -120,6 +120,41 @@ class TestInverterDeviceInfo:
 
 
 class TestDiagnostics:
+    async def test_diagnostics_explain_missing_daily_energy(self, mock_hass, make_coordinator):
+        entry = FakeEntry()
+        coordinator = entry.runtime_data = make_coordinator()
+        sample = {
+            AlphaESSNames.DailyEnergyDate: "2026-12-24",
+            AlphaESSNames.DailyBatteryCharge: 5,
+            AlphaESSNames.DailyGridCharge: 6,
+            AlphaESSNames.TodayIncome: None,
+        }
+        coordinator.data = {
+            "first_serial": sample,
+            "second_serial": {
+                **sample, AlphaESSNames.DailyGridCharge: 5, AlphaESSNames.TodayIncome: 0,
+                AlphaESSNames.DailyPvGeneration: 8, AlphaESSNames.DailyFeedIn: 10,
+            },
+            "third_serial": {},
+        }
+
+        energy = (await async_get_config_entry_diagnostics(mock_hass, entry))["daily_energy"]
+
+        assert energy["inverter_1"] == {
+            "source_date": "2026-12-24",
+            "battery_charge_kwh": 5, "grid_charge_kwh": 6,
+            "pv_generation_kwh": None, "feed_in_kwh": None,
+            "solar_to_battery_unavailable_reason": "grid_charge_exceeds_battery_charge",
+            "solar_to_load_unavailable_reason": "missing_or_invalid_counter",
+            "today_income_unavailable_reason": "missing_or_invalid_income",
+            "today_income_reported": False,
+        }
+        assert energy["inverter_2"]["solar_to_battery_unavailable_reason"] is None
+        assert energy["inverter_2"]["solar_to_load_unavailable_reason"] == "feed_in_exceeds_generation"
+        assert energy["inverter_2"]["today_income_reported"] is True
+        assert energy["inverter_2"]["today_income_unavailable_reason"] is None
+        assert energy["inverter_3"]["solar_to_battery_unavailable_reason"] == "missing_or_invalid_source_date"
+
     async def test_diagnostics_redacts_sensitive_data(self, mock_hass, make_coordinator):
         coordinator = make_coordinator(models=["SMILE5-INV"])
         coordinator.data = {
@@ -133,7 +168,11 @@ class TestDiagnostics:
             }
         }
         entry = FakeEntry(
-            data={"AppID": "app-id", "AppSecret": "app-secret", ENERGY_CYCLES: {"AL_SERIAL": {"day": "2026-12-16"}}},
+            data={
+                "AppID": "app-id", "AppSecret": "app-secret",
+                ENERGY_CYCLES: {"AL_SERIAL": {"day": "2026-12-16"}},
+                INCOME_CYCLES: {"AL_SERIAL": {"day": "2026-12-16"}},
+            },
             options={"scan_interval_seconds": 60},
         )
         entry.runtime_data = coordinator
@@ -143,6 +182,7 @@ class TestDiagnostics:
         assert result["entry"]["data"]["AppID"] == "**REDACTED**"
         assert result["entry"]["data"]["AppSecret"] == "**REDACTED**"
         assert result["entry"]["data"][ENERGY_CYCLES] == "**REDACTED**"
+        assert result["entry"]["data"][INCOME_CYCLES] == "**REDACTED**"
         inverter = result["data"]["inverter_1"]
         assert inverter[AlphaESSNames.registerKey] == "**REDACTED**"
         assert inverter[AlphaESSNames.password] == "**REDACTED**"

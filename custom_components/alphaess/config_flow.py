@@ -31,7 +31,7 @@ from homeassistant.util import dt as dt_util
 from alphaess.alphaess import AlphaESSApiError
 
 from .button import create_persistent_notification as _notify
-from .client import AlphaESSClient
+from .client import AlphaESSClient, systems_by_serial
 from .const import (
     AUTH_FAILURE_CODES,
     CONF_ALT_POLLING_MODE,
@@ -103,7 +103,10 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     except (aiohttp.ClientError, TimeoutError):
         raise CannotConnect
 
-    return {"title": data["AppID"], "ess_list": ess_list or []}
+    systems = systems_by_serial(ess_list)
+    if systems is None:
+        raise CannotConnect
+    return {"title": data["AppID"], "ess_list": list(systems.values())}
 
 
 class AlphaESSConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -148,9 +151,7 @@ class AlphaESSConfigFlow(ConfigFlow, domain=DOMAIN):
                 subentries = []
 
                 for unit in result["ess_list"]:
-                    serial = unit.get("sysSn")
-                    if not serial:
-                        continue
+                    serial = unit["sysSn"]
 
                     model = unit.get("minv", "Unknown")
 

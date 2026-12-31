@@ -77,7 +77,7 @@ By default, a new entity gets an ID such as `sensor.<sn>_daily_pv_generation`, w
 Select the pencil (**Reconfigure**) on an inverter's row under the Alpha ESS entry.
 
 - **IP Address (optional)** connects to the inverter's dongle. See [Local Inverter Support](#local-inverter-support).
-- **Inverter time zone** sets the calendar day for this site's energy readings. Leave it blank to follow Home Assistant or enter an IANA time zone such as `Australia/Adelaide`. The integration follows daylight saving changes for the selected zone.
+- **Inverter time zone** sets the calendar day for energy readings and the local clock for duration buttons. Home Assistant also uses it for Storion-S5 timestamps that omit the UTC offset. Leave it blank to follow Home Assistant or enter an IANA time zone such as `Australia/Adelaide`.
 - **Disable notifications on charge/discharge confirmation** is on by default. Turn it off to get a persistent notification for each duration button, schedule Apply or Discard, Reset and EV charger command, including the ones that fail. Failures are raised in Home Assistant either way.
 - **Battery controls** selects which battery settings Home Assistant can change on this inverter. See [Battery control profiles](#battery-control-profiles).
 - **Unbind inverter from account** removes the system from both your AlphaESS developer account and Home Assistant.
@@ -98,27 +98,34 @@ If the first power reading is missing, the integration checks the other measurem
 
 Schedule checks, charger discovery and local diagnostics run in the background. All stages share the same cloud rate limit.
 
-Income sensors wait for the first successful summary from their own inverter. If that request times out, the next successful full poll supplies the currency. A valid summary without a currency uses Home Assistant's configured currency.
+Income sensors wait for the first successful summary from their own inverter. A valid summary without a currency uses Home Assistant's configured currency.
+
+In split polling mode, each inverter requests a new summary on its first turn after local midnight. **Today's Income** and **Today's Generation** become unavailable while the inverter waits its turn. If that summary request fails, Home Assistant waits for the next full poll to retry. The daily energy counters follow their own source date.
 
 **Wait for the relevant control to become available before sending a command.** Battery and EV writes are blocked while startup is incomplete. Automations that run at Home Assistant startup should wait for their target entity instead of using a fixed delay. A charger or connector that first appears on a later poll is added automatically.
 
 Availability is tracked per inverter. A working system on the same account cannot make another system's missing power data look current. A failed power read can leave daily energy available. If an inverter repeatedly fails, the integration spaces out retries while continuing to poll the others. [Local diagnostics](#local-inverter-support) can still work during a cloud outage.
 
-After three consecutive failures while another inverter still answers, the integration retries that inverter at its first opportunity at least five poll ticks later. If none answers, it keeps retrying on every poll. Routine polls read power near the end to keep readings fresh when AlphaESS slows an account down. If the remaining requests take longer than twice the full poll interval, the oldest readings can still become unavailable. Check **Last Successful Power Update** and **Telemetry Stale** before using power data in an automation.
+After three consecutive failures while another inverter still answers, the integration retries that inverter at its first opportunity at least five poll ticks later. If none answers, the next poll retries the whole account, subject to AlphaESS rate limits. Configured local loggers are checked during a cloud outage. A failed logger read clears the old readings.
+
+Routine polls read power near the end to keep readings fresh when AlphaESS slows an account down. If the remaining requests take longer than twice the full poll interval, the oldest readings can still become unavailable. Check **Last Successful Power Update** and **Telemetry Stale** before using power data in an automation.
 
 ## New read-only entities
 
-This release adds **19 read-only entity types** using data from existing polls. On a fully supported inverter, seven are enabled by default and nine are optional. Each detected EV charger adds three enabled binary sensors. To enable an optional entity, open **Settings > Devices & services > Entities**, filter for **Alpha ESS** and disabled entities, then open the entity's settings and enable it.
+This release adds **22 read-only entity types**. On a fully supported inverter, eight are enabled by default and eleven are optional. Each detected EV charger adds three enabled binary sensors. To enable an optional entity, open **Settings > Devices & services > Entities**, filter for **Alpha ESS** and disabled entities, then open the entity's settings and enable it.
 
 | Entity | Default | What it reports |
 | --- | --- | --- |
 | Grid Import Power, Grid Export Power | Enabled | Power in each direction in W. A valid reading shows zero in the inactive direction. |
 | Battery Charging Power, Battery Discharging Power | Enabled | Power entering and leaving the battery in W. |
 | Battery Operating State | Enabled | Charging, discharging or idle, based on battery power. |
-| Inverter Cloud Connectivity | Enabled | Whether this inverter returned usable cloud measurements. |
+| Estimated Stored Energy | Enabled | Estimated energy currently in the battery in kWh. |
+| Inverter Cloud Connectivity | Enabled | Whether this inverter returned usable cloud measurements. Its attributes explain battery control and energy availability. |
 | Telemetry Stale | Enabled | A problem when power data is missing, the latest power read failed or the last successful reading is older than twice the full poll interval. |
 | Battery Charging, Battery Discharging | Optional | Separate on/off indicators for automations. |
 | Last Successful Power Update | Optional | When Home Assistant last obtained a usable power reading for this inverter. |
+| Last Successful Daily Energy Update | Optional | When Home Assistant last received a dated daily report with a usable counter. |
+| Last Successful Summary Update | Optional | When Home Assistant last received a summary with a usable measurement, even if income was missing. |
 | Configured Battery Control Profile | Optional | The local **Battery controls** selection. Only the AlphaESS app can confirm the actual working mode. |
 | Schedule Data Source | Optional | Periodic, legacy backup, legacy override or none. An inconclusive initial read leaves this unavailable. |
 | Schedule Cycle Type | Optional | Daily or weekly for a readable periodic schedule. |
@@ -126,7 +133,38 @@ This release adds **19 read-only entity types** using data from existing polls. 
 | Pending Schedule Changes | Optional | Whether a local schedule draft awaits Apply or Discard. |
 | EV Connected, EV Charging, EV Charger Fault | Enabled per charger | Cable presence, active charging and fault status from that charger's reported state. See [EV charger controls](#ev-charger-controls). |
 
-The Storion-S5 omits the four directional power sensors, Battery Operating State and the two battery direction indicators. For other models, missing or stale power readings make the affected sensors unavailable. An unavailable reading should be treated separately from a measured zero.
+The Storion-S5 omits the four directional power sensors, Battery Operating State and the two battery direction indicators. For dated Storion-S5 readings, **Last Successful Power Update** shows the sample time. A repeated sample expires after ten minutes or twice the full poll interval, whichever is longer. For samples without a timestamp, Home Assistant uses the time of receipt. Failed reads and gaps longer than twice the full poll interval still mark telemetry stale.
+
+Invalid measurements affect only the readings that depend on them. A measured zero and negative values for signed power remain valid.
+
+### Why a control or reading is unavailable
+
+Open **Inverter Cloud Connectivity** on the inverter's device page and expand **Attributes**.
+These details stay on the connectivity entity so you can read them while an affected control or sensor is unavailable.
+
+| Attribute | What to check |
+| --- | --- |
+| `control_profile` | The battery profile selected in Home Assistant. Confirm the operating mode separately in the AlphaESS app. |
+| `schedule_status` | Whether you can edit periodic or legacy schedules. A read-only profile locks the controls even when the inverter is online. If the schedule source changed, discard the draft before editing again. |
+| `backup_reserve_status` | Whether the profile permits reserve changes and the timed schedules have been verified off. |
+| `solar_to_battery_status`, `solar_to_load_status` | Whether the source date and daily counters support each estimate. Compare the two counters for the same day if they disagree. |
+| `today_income_status` | Whether the cloud summary includes a numeric income. A reported zero is valid. |
+
+During startup, these attributes show which readings are still pending. If a request fails, the status identifies the failed request. If AlphaESS replies with missing or inconsistent values, the status identifies the missing field or conflicting counters instead. The optional update timestamps retain their last successful times through failed reads and reset on reload.
+
+An offline status takes precedence over an old reading. A failed power read alone can leave the daily counters usable.
+These explanations use the existing poll results. They never enable a control or send a command.
+
+### Estimated Stored Energy
+
+Home Assistant multiplies **Current Capacity** in kWh by the battery state of charge divided by 100.
+For example, 9.09 kWh at 60% gives about 5.45 kWh. Current Capacity already reflects
+the usable percentage reported by AlphaESS. Applying that percentage again would understate the estimate.
+
+This is a snapshot of stored energy. It includes any backup reserve and does not account for conversion losses.
+It cannot tell you how much the battery can deliver to the house. Missing or invalid capacity, missing or
+stale charge level, or loss of cloud connectivity makes the estimate unavailable. A fresh 0% level gives 0 kWh.
+The Storion-S5 uses its latest usable **State of Charge** sample.
 
 ## Charge and discharge schedules
 
@@ -166,6 +204,8 @@ per-slot power values are staged locally. They are not sent while you are still
 editing related fields. Times are rounded to the nearest 15 minutes, as required
 by AlphaESS.
 
+While a draft is open, the switches show what **Apply** will send. A duration button or legacy reset can update the confirmed schedule immediately. Fields you edited keep their staged values, and the switch's `last_confirmed_state` attribute shows the confirmed setting. Discarding a draft during an outage leaves the connectivity status and retry timer unchanged.
+
 AlphaESS has no "empty" time value — an unused slot is stored as start equal
 to end (usually `00:00`–`00:00`). The time entities show such slots as
 **unknown** and the period sensors as **Not set**, rather than pretending a
@@ -193,9 +233,9 @@ accepted snapshot is reported and the newer edit remains pending for another
 Apply.
 
 If the schedule source changes between the periodic and legacy APIs during
-an edit, discard the draft and review the new values before editing again.
-An intervening service call or duration button cannot move an edit from one
-schedule to the other.
+an edit, Home Assistant blocks further edits and Apply, even if a later
+poll switches back. Select **Discard Schedule Changes**, review the current
+schedule and start a new draft.
 
 The entity UI exposes the first two charge periods and first two discharge
 periods. When a readable periodic schedule already exists, editing those periods
@@ -217,10 +257,11 @@ button reports unavailable — clear the schedule in the AlphaESS app instead.
 
 The duration buttons retarget only period/slot 1 of their side, carrying its
 existing power and cutoff over, and leave every other period untouched — in
-backup mode, slot 2 is likewise preserved from a fresh read. On a weekly
-periodic schedule a duration button refuses to retarget a first period that
-does not run today: AlphaESS would accept the write, nothing would happen
-now, and the period's other weekdays would be silently rescheduled. A press
+backup mode, slot 2 is likewise preserved from a fresh read. The start rounds
+up to the next quarter-hour in the inverter's time zone. On a weekly schedule
+the first period must include the **start day**. A press at 23:50 on Thursday
+needs a Friday period. If the interval spans a clock change or either endpoint
+is in a repeated hour, the button asks you to try again after the change. A press
 rejected by the 30-second cooldown fails with a visible error instead of
 quietly doing nothing.
 
@@ -367,6 +408,11 @@ are rebased onto the new remote schedule while explicitly staged fields remain
 pending. An immediate action uses only its own arguments plus the last confirmed
 enable pair; it never consumes staged switch values before Apply.
 
+An immediate action cannot clear a conflict with an earlier app edit. If you
+press **Apply** while a service or button is updating the same inverter, Home
+Assistant waits for it to finish and checks the updated schedule. Only edits
+you had made when you pressed **Apply** are submitted. Later edits stay pending.
+
 The diagnostic binary sensor **Recorded Schedule Flags Enabled** reports whether
 either flag in Home Assistant's last confirmed pair is on. Its unique ID remains
 compatible with the former **Time Based Control Active** entity so an existing
@@ -409,6 +455,14 @@ restoring those values. An empty or legacy schedule discards the saved periodic
 flags. A pending draft never becomes confirmed through a restart. If either
 flag is unknown, stage both switch choices and press Apply once to establish
 the pair.
+
+If a periodic write loses its reply, Home Assistant keeps only switch values
+that would be the same whether the write succeeded or failed. It never
+automatically replays the request. Check the AlphaESS app, then explicitly
+set both switches and Apply. An explicit disable is sent even when the old
+record said both were off. Home Assistant saves a per-inverter safety check
+in the config entry so a disabled switch or an older restored state cannot
+remove the reserve block after a reload.
 
 When upgrading from v0.9.0, older saved switch values have no record of
 which scheduling endpoint supplied them. For a periodic schedule, set both
@@ -583,6 +637,10 @@ on the primary charger, adjustable from 6 to 32 A in 1 A steps. It cannot set
 different limits for individual chargers on the same inverter. Check your
 installation's permitted current before changing this setting.
 
+In split polling mode the next refresh reads the limit back from the inverter
+whose setting changed, even when another inverter is due for a fast poll. A
+failed readback leaves the current unknown until it can be read again.
+
 With default naming, the primary charger keeps IDs such as
 `button.<sn>_start_charging`, `button.<sn>_stop_charging` and
 `number.<sn>_ev_charger_current_setting`. Here `<sn>` is the inverter
@@ -606,6 +664,33 @@ read status without permission to control the charger.
 Fault** is on for a reported fault. **EV Connected** is unavailable while
 finishing or faulted because those states cannot establish cable presence.
 An absent or unrecognised status leaves all three indicators unavailable.
+
+## Energy dashboard setup
+
+In **Settings > Dashboards > Energy**, choose sensors for the same inverter and metering point.
+For a battery with total charge and discharge counters, choose **Total**. Use **Standard** for the signed
+power direction where Home Assistant offers that choice.
+
+| Energy setting | AlphaESS sensor |
+| --- | --- |
+| Grid energy consumed / returned | Daily Grid Consumption / Daily Feed-in |
+| Grid power | Instantaneous Grid I/O Total (positive on import) |
+| Solar production and power | Daily PV Generation and Instantaneous Generation |
+| Energy into / out of the battery | Daily Battery Charge / Daily Battery Discharge |
+| Battery power | Instantaneous Battery I/O (positive on discharge) |
+| Battery capacity | Current Capacity |
+| Battery state of charge | Instantaneous Battery SOC or State of Charge on the Storion-S5 |
+
+Use the separate **Grid Import Power**, **Grid Export Power**, **Battery Charging Power** and
+**Battery Discharging Power** sensors for displays that need one direction per sensor. Some models
+omit live power. In Home Assistant 2027.1 the editor can offer to create energy helpers from
+signed power. When using the native daily counters, skip those helpers to avoid counting a flow twice.
+Keep existing metering sources if they already cover the same energy.
+
+Use **Estimated Stored Energy** for a gauge or history graph. The dashboard's capacity field needs
+the full usable capacity, and its charge and discharge fields need energy totals. Signed power alone
+cannot separate solar charging from grid charging. See [Derived solar readings](#derived-solar-readings).
+Home Assistant 2027.1 also supports fixed charges in Energy settings. Add each charge only once.
 
 ## Currency and daily history sensors
 
@@ -644,6 +729,13 @@ counting the day's existing energy a second time during a midday upgrade.
 Reloading the integration keeps the cutoff. The integration leaves earlier
 Recorder history and statistics untouched.
 
+**Today's Income** has its own cutoff and reset cycle. AlphaESS supplies
+income in an undated summary, so the integration uses the day it requested
+that summary. If the first reading of a new day repeats the previous day's
+nonzero amount, Home Assistant waits for it to change before counting it.
+This comparison uses the last value seen since the integration loaded.
+A reported zero is valid, and corrections within a day can reduce the total.
+
 ### Derived solar readings
 
 | Reading | Calculation using AlphaESS daily counters |
@@ -651,13 +743,22 @@ Recorder history and statistics untouched.
 | Solar to Battery | Battery charge (`eCharge`) minus grid charge (`eGridCharge`) |
 | Solar to Load | PV generation (`epv`) minus feed-in (`eOutput`) |
 
-These are estimates. For example, the feed-in counter can include battery
-exports. A missing, non-numeric or negative input, or a component larger than
+These are estimates. **Solar to Load** can include energy used to charge the
+battery, and feed-in can include battery exports. Adding **Solar to Load** and
+**Solar to Battery** can double count energy.
+
+A missing, non-numeric or negative input, or a component larger than
 the corresponding total, makes the derived reading **unavailable**. A valid
 difference of zero still reports zero. The source counters remain visible
 when available, so you can compare them for the same **Daily Energy Date**.
 The derived sensors use Home Assistant's `total` state class so a downward
 correction during the day does not start another cycle.
+
+In a diagnostics download, `daily_energy` explains missing derived readings
+for each inverter. For example, `grid_charge_exceeds_battery_charge` means
+the reported grid charge exceeds total battery charge for that day.
+`today_income_reported` distinguishes a numeric **Today's Income**, including
+zero, from a missing or invalid cloud value.
 
 ## AlphaESS request limits
 
@@ -740,7 +841,7 @@ screenshots and request logs.
 ### Issue: Entities becoming unavailable/not working and/or defaulting to 0
 
 Allow the [background startup checks](#startup-and-availability) to finish.
-Check **Inverter Cloud Connectivity**, **Telemetry Stale** and, for daily
+Check the [Inverter Cloud Connectivity attributes](#why-a-control-or-reading-is-unavailable), **Telemetry Stale** and, for daily
 readings, **Daily Energy Date**. If only the derived solar readings are
 unavailable, [compare the source counters](#derived-solar-readings).
 For a persistent issue, review and attach both of the following.
@@ -857,7 +958,8 @@ documents one legacy discharge update per 24 hours. The integration's
 readback verifies the cloud setting. Check **Battery Backup Reserve** in the
 app to confirm the effect on your inverter.
 
-If Home Assistant has a confirmed enabled timer, a missing or denied periodic
+If Home Assistant has an enabled timer, an unconfirmed timer change or an
+older saved **on** state with no schedule source, a missing or denied periodic
 schedule cannot establish that the timer was disabled. Confirm the mode in
 the AlphaESS app. If the periodic schedule is available, use **Automatic** to
 turn off both schedule switches and Apply before selecting the reserve profile.
@@ -876,7 +978,9 @@ discharge, and its SOC value on periodic systems applies to the periods.
 `alphaess.export_raw_snapshot` returns the [redacted responses already held
 by Home Assistant](#exporting-the-raw-api-responses). No API request is made.
 With one loaded Alpha ESS entry you can omit the target. For multiple
-entries, select one using any of these fields.
+entries, select one using any of these fields. On Home Assistant 2027.1 and later,
+choosing a device hides the entry and serial fields. Choosing an entry hides the serial field.
+Clear the selection to switch targeting methods. A charger selects its entire parent account.
 
 | Field | Description |
 | --- | --- |
@@ -889,3 +993,11 @@ action: alphaess.export_raw_snapshot
 data: {}
 response_variable: snapshot
 ```
+
+## Testing against a Home Assistant beta
+
+Pull requests and pushes to `main` test Home Assistant 2026.11.0 and the latest stable release.
+Once the workflow is on the repository's default branch, open **Actions > CI > Run workflow**,
+choose the branch and enter an exact `beta_version` such as `2027.1.0b0`. The manual run adds
+that beta to the test matrix. All three versions use the AlphaESS library pinned in the manifest
+and require 100% statement coverage.

@@ -115,15 +115,25 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
     def extra_restore_state_data(self) -> RestoredExtraData | None:
         """Keep confirmed intent even when Core omits unavailable state attributes."""
         if self._pending_restore is not None:
-            return RestoredExtraData({
+            attributes = {
                 ATTR_LAST_CONFIRMED_STATE: "on" if self._pending_restore else "off",
                 ATTR_CONFIRMED_SCHEDULE_STORE: "periodic",
-            })
-        attributes = self.extra_state_attributes
+            }
+        else:
+            attributes = self.extra_state_attributes
         if ATTR_CONFIRMED_SCHEDULE_STORE not in attributes:
             if self._coordinator.reserve_veto_active(self._serial):
                 return RestoredExtraData({ATTR_RESERVE_VETO: True})
+            if attributes[ATTR_LAST_CONFIRMED_STATE] == "on":
+                # Distinguish a current legacy ON from ambiguous upgrade data.
+                return RestoredExtraData({**attributes, ATTR_CONFIRMED_SCHEDULE_STORE: "legacy"})
             return None
+        if (
+            attributes[ATTR_LAST_CONFIRMED_STATE] == "off"
+            and self._coordinator.reserve_veto_active(self._serial)
+        ):
+            # The other switch may be disabled in HA.
+            return RestoredExtraData({**attributes, ATTR_RESERVE_VETO: True})
         return RestoredExtraData(attributes)
 
     @callback
@@ -134,22 +144,28 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
     async def async_added_to_hass(self) -> None:
         """Hand the last published state back as the recorded answer."""
         await super().async_added_to_hass()
+        last_state = None
         if extra := await self.async_get_last_extra_data():
             attributes = extra.as_dict()
         else:
             last_state = await self.async_get_last_state()
             attributes = getattr(last_state, "attributes", {}) or {}
         # Earlier versions saved an identical state for both schedule stores.
-        # Its source cannot be reconstructed when restoring after an upgrade.
-        if attributes.get(ATTR_RESERVE_VETO) is True:
-            self._coordinator.remember_reserve_veto(self._serial)
-        if attributes.get(ATTR_CONFIRMED_SCHEDULE_STORE) != "periodic":
-            return
+        # An untagged ON can block reserve changes but cannot supply a flag.
+        source = attributes.get(ATTR_CONFIRMED_SCHEDULE_STORE)
         restored = attributes.get(ATTR_LAST_CONFIRMED_STATE)
+        if self._coordinator.periodic_write_guard(self._serial) is None and (
+            attributes.get(ATTR_RESERVE_VETO) is True
+            or (source is None and restored == "on")
+            or (ATTR_LAST_CONFIRMED_STATE not in attributes and getattr(last_state, "state", None) == "on")
+        ):
+            self._coordinator.remember_reserve_veto(self._serial)
+        if source != "periodic":
+            return
         if restored not in ("on", "off"):
             return
         self._pending_restore = int(restored == "on")
-        if self._pending_restore:
+        if self._pending_restore and self._coordinator.periodic_write_guard(self._serial) is None:
             self._coordinator.remember_reserve_veto(self._serial)
         self._restore_periodic_flag()
 
@@ -160,8 +176,10 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         if self._pending_restore is None or coordinator.get_periodic_read_state(self._serial) == PERIODIC_READ_UNKNOWN:
             return
         value, self._pending_restore = self._pending_restore, None
+        guard = coordinator.periodic_write_guard(self._serial)
         if (
             not coordinator.has_periodic_schedule_snapshot(self._serial)
+            or (guard is not None and guard.get(f"{self._coordinator_key}Cycle") != value)
             or coordinator.recorded_schedule_flag(self._serial, self._coordinator_key) is not None
             or self._serial not in coordinator.data
         ):

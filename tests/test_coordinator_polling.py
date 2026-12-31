@@ -176,6 +176,29 @@ class TestEvControl:
         )
         coordinator.async_request_refresh.assert_awaited_once()
 
+    @pytest.mark.parametrize(("reply", "expected"), [({"currentsetting": "9"}, 9), (TimeoutError(), None)])
+    async def test_split_current_readback_targets_the_written_inverter(
+        self, make_coordinator, mock_api, reply, expected
+    ):
+        _configure_success_api(mock_api, with_ev=True)
+        mock_api.getESSList.return_value.append({"sysSn": SERIAL2, "minv": "SMILE5-INV"})
+        mock_api.getEvChargerConfigList.side_effect = lambda sn: [{"evchargerSn": f"EV-{sn}"}]
+        mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
+        coordinator = make_coordinator(alt=True, scan_seconds=3600, fast_seconds=15)
+        await coordinator.async_refresh()
+        mock_api.getLastPowerData.reset_mock()
+        mock_api.getEvChargerCurrentsBySn.reset_mock()
+        mock_api.getEvChargerCurrentsBySn.side_effect = [reply]
+        coordinator.async_request_refresh.side_effect = coordinator.async_refresh
+
+        await coordinator.set_ev_charger_current(SERIAL2, 10)
+
+        mock_api.getLastPowerData.assert_awaited_once_with(SERIAL)
+        assert coordinator.data[SERIAL][AlphaESSNames.evcurrentsetting] == 16
+        assert coordinator.data[SERIAL2][AlphaESSNames.evcurrentsetting] == expected
+        await coordinator.async_refresh()
+        mock_api.getEvChargerCurrentsBySn.assert_awaited_once_with(SERIAL2)
+
     async def test_set_ev_charger_current_api_rejection_propagates(
         self, make_coordinator, mock_api
     ):
@@ -245,6 +268,8 @@ class TestChargeDischargeCommands:
         coordinator.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
         periodic = _periodic_schedule()
         mock_api.getTimeChargeBySn.return_value = periodic
+        listener = MagicMock()
+        coordinator.async_add_listener(listener)
 
         await coordinator.update_discharge(SERIAL, 30)
 
@@ -257,7 +282,7 @@ class TestChargeDischargeCommands:
         assert periodic_write["dischargeTimeList"][0]["chargeLimit"] == 10
         assert periodic_write["dischargeTimeList"][0]["chargePower"] == 2500
         assert coordinator.data[SERIAL]["ctrDis"] == 1
-        coordinator.async_set_updated_data.assert_called()
+        listener.assert_called_once_with()
 
     async def test_update_discharge_uses_legacy_backup_on_6017(
         self, make_coordinator, mock_api
@@ -290,6 +315,8 @@ class TestChargeDischargeCommands:
         coordinator.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
         periodic = _periodic_schedule()
         mock_api.getTimeChargeBySn.return_value = periodic
+        listener = MagicMock()
+        coordinator.async_add_listener(listener)
 
         await coordinator.update_charge(SERIAL, 60)
 
@@ -302,7 +329,7 @@ class TestChargeDischargeCommands:
         assert periodic_write["chargeTimeList"][0]["chargeLimit"] == 90
         assert periodic_write["chargeTimeList"][0]["chargePower"] == 3000
         assert coordinator.data[SERIAL]["gridCharge"] == 1
-        coordinator.async_set_updated_data.assert_called()
+        listener.assert_called_once_with()
 
     async def test_update_charge_uses_legacy_backup_on_6017(
         self, make_coordinator, mock_api
@@ -328,6 +355,8 @@ class TestChargeDischargeCommands:
 
     async def test_update_charge_serial_missing(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
+        listener = MagicMock()
+        coordinator.async_add_listener(listener)
         coordinator.data = {}
         coordinator.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
         mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
@@ -336,12 +365,14 @@ class TestChargeDischargeCommands:
             await coordinator.update_charge(SERIAL, 60)
         mock_api.getTimeChargeBySn.assert_not_awaited()
         mock_api.setTimeChargeBySn.assert_not_awaited()
-        coordinator.async_set_updated_data.assert_not_called()
+        listener.assert_not_called()
 
     async def test_update_charge_fails_closed_when_periodic_read_is_inconclusive(
         self, make_coordinator, mock_api
     ):
         coordinator = make_coordinator()
+        listener = MagicMock()
+        coordinator.async_add_listener(listener)
         coordinator.data = {SERIAL: {}}
         mock_api.getTimeChargeBySn.return_value = None
 
@@ -350,7 +381,7 @@ class TestChargeDischargeCommands:
 
         mock_api.setTimeChargeBySn.assert_not_awaited()
         mock_api.updateChargeConfigInfo.assert_not_awaited()
-        coordinator.async_set_updated_data.assert_not_called()
+        listener.assert_not_called()
 
 
 def _configure_success_api(mock_api, serial=SERIAL, model="SMILE5-INV", with_ev=False):

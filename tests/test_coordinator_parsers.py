@@ -1,10 +1,14 @@
 """Tests for the data parsing helpers in the AlphaESS coordinator."""
 
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 import pytest
 
 from custom_components.alphaess.coordinator import (
     DataProcessor,
     InverterDataParser,
+    ScheduleWriteError,
     TimeHelper,
 )
 from custom_components.alphaess.enums import AlphaESSNames
@@ -39,30 +43,44 @@ class TestDataProcessor:
 
 class TestTimeHelper:
     def test_get_rounded_time_format(self):
-        value = TimeHelper.calculate_time_window(0)[0]
-        hours, minutes = value.split(":")
-        assert 0 <= int(hours) <= 23
-        assert int(minutes) in (0, 15, 30, 45)
+        start, _ = TimeHelper.calculate_time_window(0, UTC)
+        assert start.minute in (0, 15, 30, 45)
+        assert start.second == start.microsecond == 0
 
     def test_get_rounded_time_past_45_rolls_to_next_hour(self, freezer):
         freezer.move_to("2026-06-11 10:50:00")
-        assert TimeHelper.calculate_time_window(0)[0] == "11:00"
+        assert TimeHelper.calculate_time_window(0, UTC)[0] == datetime(2026, 6, 11, 11, tzinfo=UTC)
 
     def test_get_rounded_time_mid_hour(self, freezer):
         freezer.move_to("2026-06-11 10:20:00")
-        assert TimeHelper.calculate_time_window(0)[0] == "10:30"
+        assert TimeHelper.calculate_time_window(0, UTC)[0] == datetime(2026, 6, 11, 10, 30, tzinfo=UTC)
 
     def test_calculate_time_window(self):
-        start, end = TimeHelper.calculate_time_window(60)
-        start_h, start_m = (int(x) for x in start.split(":"))
-        end_h, end_m = (int(x) for x in end.split(":"))
-        start_total = start_h * 60 + start_m
-        end_total = end_h * 60 + end_m
-        # End is start + 60 minutes, modulo a day
-        assert (end_total - start_total) % (24 * 60) == 60
+        start, end = TimeHelper.calculate_time_window(60, UTC)
+        assert end - start == timedelta(hours=1)
+
+    def test_next_quarter_skips_missing_hour(self, freezer):
+        freezer.move_to("2026-10-03T16:25:00Z")  # 01:55 ACST
+        start, end = TimeHelper.calculate_time_window(30, ZoneInfo("Australia/Adelaide"))
+        assert (start.hour, start.minute, end.hour, end.minute) == (3, 0, 3, 30)
+
+    @pytest.mark.parametrize("instant", ["2026-04-04T15:25:00Z", "2026-10-03T16:10:00Z"])
+    def test_unrepresentable_clock_change_is_rejected(self, freezer, instant):
+        freezer.move_to(instant)
+        with pytest.raises(ScheduleWriteError, match="clock change"):
+            TimeHelper.calculate_time_window(30, ZoneInfo("Australia/Adelaide"))
 
 
 class TestParseEnergyData:
+    @pytest.mark.parametrize("bad", [True, "0", {}, -1, float("inf"), float("nan"), 10**400])
+    def test_invalid_counters_do_not_affect_valid_zero(self, parser, bad):
+        data = parser.parse_energy_data({"epv": bad, "eOutput": 0, "theDate": 200})
+        assert data[AlphaESSNames.SolarProduction] is None
+        assert data[AlphaESSNames.DailyPvGeneration] is None
+        assert data[AlphaESSNames.SolarToLoad] is None
+        assert data[AlphaESSNames.DailyFeedIn] == 0
+        assert data[AlphaESSNames.DailyEnergyDate] is None
+
     def test_full_payload(self, parser):
         data = parser.parse_energy_data(
             {
@@ -91,6 +109,18 @@ class TestParseEnergyData:
 
 
 class TestParseSummaryData:
+    def test_invalid_counts_and_percentages_are_isolated(self, parser):
+        data = parser.parse_summary_data({
+            "moneyType": [], "eload": -1, "treeNum": False, "totalIncome": -0.15,
+            "eselfConsumption": 1.1, "eselfSufficiency": 0,
+        }, fallback_currency="AUD")
+        assert data[AlphaESSNames.CurrencyCode] == "AUD"
+        assert data[AlphaESSNames.TotalLoad] is None
+        assert data[AlphaESSNames.treePlanted] is None
+        assert data[AlphaESSNames.Income] == -0.15
+        assert data[AlphaESSNames.SelfConsumption] is None
+        assert data[AlphaESSNames.SelfSufficiency] == 0
+
     def test_currency_from_api(self, parser):
         data = parser.parse_summary_data({"moneyType": "GBP", "eload": 5})
         assert data[AlphaESSNames.CurrencyCode] == "GBP"
@@ -199,6 +229,13 @@ class TestParsePowerData:
 
 
 class TestParseEvData:
+    @pytest.mark.parametrize(("raw", "expected"), [
+        ("10", 10), (0, 0), (-1, None), ("N/A", None), (True, None),
+        ("NaN", None), ("inf", None), (10**400, None),
+    ])
+    def test_household_current(self, parser, raw, expected):
+        assert parser.ev_current({"currentsetting": raw}) == expected
+
     @pytest.mark.parametrize(("payload", "expected"), [
         ([{"evchargerStatus": 0}], 0),
         ({"evchargerStatus": "3"}, 3),

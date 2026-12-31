@@ -8,6 +8,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import ChildDeviceInfo, DeviceInfo
+from yarl import URL
 
 from .const import (
     CONF_EV_CHARGER_MODEL,
@@ -33,7 +34,7 @@ def logger_metadata(data: dict) -> dict[str, str]:
     ip = data.get(AlphaESSNames.localIP)
     if not ip or ip == "0" or data.get(AlphaESSNames.deviceStatus) is None:
         return {}
-    metadata = {"configuration_url": f"http://{ip}"}
+    metadata = {"configuration_url": str(URL.build(scheme="http", host=ip))}
     if sw := data.get(AlphaESSNames.softwareVersion):
         metadata["sw_version"] = sw
     if hw := data.get(AlphaESSNames.hardwareVersion):

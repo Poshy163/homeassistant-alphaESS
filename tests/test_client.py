@@ -68,6 +68,14 @@ async def test_unreadable_reply_is_an_ordinary_request_failure(client, body):
         await client.getESSList()
 
 
+async def test_http_204_during_write_is_an_uncertain_response_without_replay(client):
+    response = _response(None, status=204).__aenter__.return_value
+    client.session.post = AsyncMock(return_value=response)
+    with pytest.raises(aiohttp.ClientError, match="unreadable reply"):
+        await client.api_post("https://example.invalid", {})
+    client.session.post.assert_awaited_once()
+
+
 async def test_certificate_error_keeps_its_own_type_and_reason(client):
     error = aiohttp.ClientConnectorCertificateError(MagicMock(), ssl.SSLCertVerificationError("expired"))
     client.session.get.side_effect = error
