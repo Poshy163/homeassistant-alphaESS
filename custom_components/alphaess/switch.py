@@ -74,7 +74,6 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
     def __init__(self, coordinator, serial, config, description, device_info=None):
         super().__init__(coordinator)
         self.entity_description = description
-        self._coordinator = coordinator
         self._serial = serial
         self._coordinator_key = description.coordinator_key
         self._optimistic_state: bool | None = None
@@ -87,7 +86,7 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         """Return True if the switch is on."""
         if self._optimistic_state is not None:
             return self._optimistic_state
-        data = self._coordinator.data.get(self._serial, {})
+        data = self.coordinator.data.get(self._serial, {})
         value = data.get(self._coordinator_key)
         if value is None:
             return None
@@ -102,12 +101,12 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
     @property
     def extra_state_attributes(self) -> dict[str, str]:
         """Persist confirmed intent separately from the displayed draft."""
-        value = self._coordinator.recorded_schedule_flag(
+        value = self.coordinator.recorded_schedule_flag(
             self._serial, self._coordinator_key
         )
         state = "unknown" if value is None else ("on" if value else "off")
         attributes = {ATTR_LAST_CONFIRMED_STATE: state}
-        if value is not None and self._coordinator.has_periodic_schedule_snapshot(self._serial):
+        if value is not None and self.coordinator.has_periodic_schedule_snapshot(self._serial):
             attributes[ATTR_CONFIRMED_SCHEDULE_STORE] = "periodic"
         return attributes
 
@@ -122,7 +121,7 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         else:
             attributes = self.extra_state_attributes
         if ATTR_CONFIRMED_SCHEDULE_STORE not in attributes:
-            if self._coordinator.reserve_veto_active(self._serial):
+            if self.coordinator.reserve_veto_active(self._serial):
                 return RestoredExtraData({ATTR_RESERVE_VETO: True})
             if attributes[ATTR_LAST_CONFIRMED_STATE] == "on":
                 # Distinguish a current legacy ON from ambiguous upgrade data.
@@ -130,7 +129,7 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
             return None
         if (
             attributes[ATTR_LAST_CONFIRMED_STATE] == "off"
-            and self._coordinator.reserve_veto_active(self._serial)
+            and self.coordinator.reserve_veto_active(self._serial)
         ):
             # The other switch may be disabled in HA.
             return RestoredExtraData({**attributes, ATTR_RESERVE_VETO: True})
@@ -154,25 +153,25 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
         # An untagged ON can block reserve changes but cannot supply a flag.
         source = attributes.get(ATTR_CONFIRMED_SCHEDULE_STORE)
         restored = attributes.get(ATTR_LAST_CONFIRMED_STATE)
-        if self._coordinator.periodic_write_guard(self._serial) is None and (
+        if self.coordinator.periodic_write_guard(self._serial) is None and (
             attributes.get(ATTR_RESERVE_VETO) is True
             or (source is None and restored == "on")
             or (ATTR_LAST_CONFIRMED_STATE not in attributes and getattr(last_state, "state", None) == "on")
         ):
-            self._coordinator.remember_reserve_veto(self._serial)
+            self.coordinator.remember_reserve_veto(self._serial)
         if source != "periodic":
             return
         if restored not in ("on", "off"):
             return
         self._pending_restore = int(restored == "on")
-        if self._pending_restore and self._coordinator.periodic_write_guard(self._serial) is None:
-            self._coordinator.remember_reserve_veto(self._serial)
+        if self._pending_restore and self.coordinator.periodic_write_guard(self._serial) is None:
+            self.coordinator.remember_reserve_veto(self._serial)
         self._restore_periodic_flag()
 
     @callback
     def _restore_periodic_flag(self) -> None:
         """Wait for the first conclusive schedule read before trusting saved intent."""
-        coordinator = self._coordinator
+        coordinator = self.coordinator
         if self._pending_restore is None or coordinator.get_periodic_read_state(self._serial) == PERIODIC_READ_UNKNOWN:
             return
         value, self._pending_restore = self._pending_restore, None
@@ -214,11 +213,11 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
 
         try:
             if self._coordinator_key == "gridCharge":
-                self._coordinator.stage_schedule_change(
+                self.coordinator.stage_schedule_change(
                     self._serial, charge={"gridCharge": value},
                 )
             elif self._coordinator_key == "ctrDis":
-                self._coordinator.stage_schedule_change(
+                self.coordinator.stage_schedule_change(
                     self._serial, discharge={"ctrDis": value},
                 )
         except Exception:
@@ -235,12 +234,4 @@ class AlphaSwitch(CoordinatorEntity, RestoreEntity, SwitchEntity):
     @property
     def available(self) -> bool:
         """Switch controls require the cloud API and a usable schedule store."""
-        if (
-            not self.coordinator.last_update_success
-            or self._serial not in self._coordinator.data
-        ):
-            return False
-        return (
-            self._coordinator.inverter_cloud_available(self._serial)
-            and self._coordinator.can_modify_time_controls(self._serial)
-        )
+        return self.coordinator.last_update_success and self.coordinator.can_stage_schedule(self._serial)

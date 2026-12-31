@@ -1518,9 +1518,7 @@ class TestRemainingWriteGuards:
         """An in-flight poll carries pre-write values; caching them would
         undo the write in the entity view."""
         coordinator = self._seed_backup(make_coordinator(), mock_api)
-        stale = _entity_data(
-            _legacy_charge(begin1="23:00"), _legacy_discharge()
-        )
+        stale = {"charge": _legacy_charge(begin1="23:00"), "discharge": _legacy_discharge()}
         coordinator._schedule_write_revisions[SERIAL] = 4
 
         coordinator._cache_legacy_state(SERIAL, stale, expected_revision=3)

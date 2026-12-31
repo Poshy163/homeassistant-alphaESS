@@ -173,7 +173,6 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
         super().__init__(coordinator)
         self.entity_description = description
         self._key = description.key
-        self._name = description.name
         self._serial = serial
         self._entry = entry
         self._ev_serial = ev_serial
@@ -184,7 +183,7 @@ class _TelemetryEntity(CoordinatorEntity[AlphaESSDataUpdateCoordinator]):
         entity_id_format = BINARY_ID if isinstance(self, BinarySensorEntity) else SENSOR_ID
         # Translate enum states even when using compatibility IDs.
         self._attr_translation_key = self._key
-        configure_entity_identity(self, entry, prefix, self._name, entity_id_format)
+        configure_entity_identity(self, entry, prefix, description.name, entity_id_format)
         self._attr_unique_id = f"{entry.entry_id}_{identity}_{self._key}"
 
     @property

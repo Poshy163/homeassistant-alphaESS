@@ -129,3 +129,12 @@ class AlphaESSNames(str, Enum):
     LastFullPoll = "Last Full Poll"
     PollTickCount = "Poll Tick Count"
     PeriodicScheduleRead = "Periodic Schedule Read"
+
+
+# The order matches ev1Power through ev4Power in the inverter response.
+EV_CONNECTOR_POWER_KEYS = (
+    AlphaESSNames.ElectricVehiclePowerOne,
+    AlphaESSNames.ElectricVehiclePowerTwo,
+    AlphaESSNames.ElectricVehiclePowerThree,
+    AlphaESSNames.ElectricVehiclePowerFour,
+)

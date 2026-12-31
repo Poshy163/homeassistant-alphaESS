@@ -22,7 +22,7 @@ from .device import build_inverter_device_info
 from .discovery import charger_devices, discovery_platform, household_on_inverter
 from .energy import reset_time, sensor_reset_time
 from .entity import configure_entity_identity
-from .enums import AlphaESSNames
+from .enums import EV_CONNECTOR_POWER_KEYS, AlphaESSNames
 from .sensorlist import (
     EV_CHARGING_DETAILS,
     FULL_SENSOR_DESCRIPTIONS,
@@ -48,16 +48,11 @@ POWER_KEYS = {
     AlphaESSNames.GridIOTotal, AlphaESSNames.GridIOL1, AlphaESSNames.GridIOL2, AlphaESSNames.GridIOL3,
     AlphaESSNames.PPV1, AlphaESSNames.PPV2, AlphaESSNames.PPV3, AlphaESSNames.PPV4, AlphaESSNames.pmeterDc,
     AlphaESSNames.PrealL1, AlphaESSNames.PrealL2, AlphaESSNames.PrealL3, AlphaESSNames.StateOfCharge, AlphaESSNames.pev,
+    *EV_CONNECTOR_POWER_KEYS,
 }
 
-EV_CONNECTOR_POWER_KEYS = {
-    AlphaESSNames.ElectricVehiclePowerOne,
-    AlphaESSNames.ElectricVehiclePowerTwo,
-    AlphaESSNames.ElectricVehiclePowerThree,
-    AlphaESSNames.ElectricVehiclePowerFour,
-}
-
-EV_RELATED_KEYS = EV_CONNECTOR_POWER_KEYS | {
+EV_RELATED_KEYS = {
+    *EV_CONNECTOR_POWER_KEYS,
     AlphaESSNames.evchargersn,
     AlphaESSNames.evchargermodel,
     AlphaESSNames.evchargerstatus,
@@ -169,7 +164,6 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
         self._config = config
         self._key = key_supported_states.key
         self._serial = serial
-        self._coordinator = coordinator
         self._extra_serial = extra_serial
         self._attr_device_info = device_info
         identity = f"{serial}_{extra_serial}" if extra_serial else serial
@@ -185,8 +179,8 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
     @property
     def _values(self):
         if self._extra_serial:
-            return self._coordinator.extra_chargers.get(self._serial, {}).get(self._extra_serial, {})
-        return self._coordinator.data.get(self._serial, {})
+            return self.coordinator.extra_chargers.get(self._serial, {}).get(self._extra_serial, {})
+        return self.coordinator.data.get(self._serial, {})
 
     @property
     def last_reset(self):
@@ -205,17 +199,17 @@ class AlphaESSSensor(CoordinatorEntity, SensorEntity):
             self._key not in LOCAL_SENSOR_KEYS
             and self._key not in {AlphaESSNames.PollMode, AlphaESSNames.LastPollType,
                                   AlphaESSNames.LastFullPoll, AlphaESSNames.PollTickCount}
-            and not self._coordinator.inverter_cloud_available(self._serial)
+            and not self.coordinator.inverter_cloud_available(self._serial)
         ):
             return False
-        if self._key in EV_RELATED_KEYS and not self._coordinator.has_ev_chargers(self._serial):
+        if self._key in EV_RELATED_KEYS and not self.coordinator.has_ev_chargers(self._serial):
             return False
 
         if self._key in DATED_TOTALS:
             return serial_data.get(self._key) is not None and reset_time(
                 self._config, self._serial, serial_data.get(AlphaESSNames.DailyEnergyDate)
             ) is not None
-        if self._key in POWER_KEYS or self._key in EV_CONNECTOR_POWER_KEYS:
+        if self._key in POWER_KEYS:
             return not serial_data.get("Telemetry Stale", False) and serial_data.get(self._key) is not None
 
         # Invalid or missing measurements affect only their own sensor. Zero is valid.

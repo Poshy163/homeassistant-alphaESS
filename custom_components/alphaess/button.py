@@ -108,7 +108,6 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
         super().__init__(coordinator)
         self.entity_description = key_supported_states
         self._serial = serial
-        self._coordinator = coordinator
         self._name = key_supported_states.name
         self._key = key_supported_states.key
         self._extra = extra
@@ -142,8 +141,7 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                         self._serial, self._subentry.subentry_id, result,
                     )
                     return result
-                else:
-                    _LOGGER.warning("Could not find live subentry %s", self._subentry.subentry_id)
+                _LOGGER.warning("Could not find live subentry %s", self._subentry.subentry_id)
             else:
                 _LOGGER.warning("Could not find config entry %s", self._config.entry_id)
         else:
@@ -165,7 +163,7 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
             no status at all, which used to block every command indefinitely.
             """
             try:
-                await self._coordinator.control_ev(self._serial, self._ev_serial, direction)
+                await self.coordinator.control_ev(self._serial, self._ev_serial, direction)
             except Exception as err:
                 api_rejection = isinstance(err, AlphaESSApiError)
                 failure = "rejected" if api_rejection else "could not send"
@@ -201,7 +199,7 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
 
         if self._key == AlphaESSNames.ButtonApplySchedule:
             try:
-                await self._coordinator.async_apply_schedule_draft(self._serial)
+                await self.coordinator.async_apply_schedule_draft(self._serial)
             except (SchedulePartialWriteError, ScheduleWriteUnknownError) as err:
                 # Part of the change may already be live (backup mode writes
                 # two stores), or the response was lost after the POST. Say
@@ -229,7 +227,7 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                     title=f"{self._serial} Apply failed",
                 )
                 raise
-            newer_edits = self._coordinator.has_schedule_draft(self._serial)
+            newer_edits = self.coordinator.has_schedule_draft(self._serial)
             await self._notify(
                 message=(
                     f"AlphaESS accepted the submitted schedule changes for "
@@ -246,15 +244,15 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
             return
 
         if self._key == AlphaESSNames.ButtonDiscardSchedule:
-            self._coordinator.discard_schedule_draft(self._serial)
+            self.coordinator.discard_schedule_draft(self._serial)
             await self._notify(
                 message=f"Pending schedule changes discarded for {self._serial}.",
                 title=f"{self._serial} Schedule Restored",
             )
             return
 
-        last_discharge_update = self._coordinator.last_discharge_update
-        last_charge_update = self._coordinator.last_charge_update
+        last_discharge_update = self.coordinator.last_discharge_update
+        last_charge_update = self.coordinator.last_charge_update
         rate_limit = ALPHA_POST_REQUEST_RESTRICTION.total_seconds()
 
         async def handle_time_restriction(last_update_dict, update_fn, movement_direction):
@@ -322,7 +320,7 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                 previous_discharge = last_discharge_update.get(self._serial)
                 last_discharge_update[self._serial] = last_charge_update[self._serial] = now
                 try:
-                    await self._coordinator.reset_config(self._serial)
+                    await self.coordinator.reset_config(self._serial)
                 except (SchedulePartialWriteError, ScheduleWriteUnknownError) as err:
                     completed = time_mod.monotonic()
                     last_discharge_update[self._serial] = completed
@@ -361,10 +359,10 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
                     f"The reset for {self._serial} is rate limited. {wait_message}"
                 )
         elif self._movement_state == "Discharge":
-            await handle_time_restriction(last_discharge_update, self._coordinator.update_discharge,
+            await handle_time_restriction(last_discharge_update, self.coordinator.update_discharge,
                                           self._movement_state)
         elif self._movement_state == "Charge":
-            await handle_time_restriction(last_charge_update, self._coordinator.update_charge,
+            await handle_time_restriction(last_charge_update, self.coordinator.update_charge,
                                           self._movement_state)
 
     @property
@@ -374,36 +372,29 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
             # Discard is entirely local. Keep the escape hatch available even
             # if the cloud is down while edits are pending.
             return (
-                self._coordinator.has_schedule_draft(self._serial)
-                and not self._coordinator.is_schedule_apply_in_progress(self._serial)
+                self.coordinator.has_schedule_draft(self._serial)
+                and not self.coordinator.is_schedule_apply_in_progress(self._serial)
             )
         if not self.coordinator.last_update_success:
             return False
-        serial_data = self._coordinator.data.get(self._serial)
+        serial_data = self.coordinator.data.get(self._serial)
         if serial_data is None:
             return False
         if self._ev_serial is not None:
-            return self._coordinator.inverter_cloud_available(self._serial) and (
-                self._ev_serial in self._coordinator.extra_chargers.get(self._serial, {})
+            return self.coordinator.inverter_cloud_available(self._serial) and (
+                self._ev_serial in self.coordinator.extra_chargers.get(self._serial, {})
                 if self._extra else serial_data.get(AlphaESSNames.evchargersn) == self._ev_serial
             )
         if self._key == AlphaESSNames.ButtonApplySchedule:
             return (
-                self._coordinator.inverter_cloud_available(self._serial)
-                and self._coordinator.can_stage_schedule(self._serial)
-                and self._coordinator.has_schedule_draft(self._serial)
-                and not self._coordinator.is_schedule_apply_in_progress(self._serial)
+                self.coordinator.can_stage_schedule(self._serial)
+                and self.coordinator.has_schedule_draft(self._serial)
+                and not self.coordinator.is_schedule_apply_in_progress(self._serial)
             )
         if self._key == AlphaESSNames.ButtonRechargeConfig:
             # The reset clears only the legacy backup stores; on a system the
             # periodic schedule governs it could only fail, so report it as
             # unavailable there instead.
-            return (
-                self._coordinator.inverter_cloud_available(self._serial)
-                and self._coordinator.can_reset_schedule(self._serial)
-            )
+            return self.coordinator.can_reset_schedule(self._serial)
         # All remaining buttons are timed charge or discharge actions.
-        return (
-            self._coordinator.inverter_cloud_available(self._serial)
-            and self._coordinator.can_modify_time_controls(self._serial)
-        )
+        return self.coordinator.can_stage_schedule(self._serial)

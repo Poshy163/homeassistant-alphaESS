@@ -75,7 +75,6 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def __init__(self, coordinator, serial, config, description, device_info=None):
         super().__init__(coordinator)
         self.entity_description = description
-        self._coordinator = coordinator
         self._serial = serial
         self._attr_device_info = device_info
         configure_entity_identity(self, config, serial, description.name, ENTITY_ID_FORMAT)
@@ -85,7 +84,7 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        value = self._coordinator.data.get(self._serial, {}).get(
+        value = self.coordinator.data.get(self._serial, {}).get(
             AlphaESSNames.ScheduleFlagsEnabled
         )
         return None if value is None else bool(value)
@@ -94,10 +93,10 @@ class AlphaScheduleControlBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def available(self) -> bool:
         if not self.coordinator.last_update_success:
             return False
-        serial_data = self._coordinator.data.get(self._serial)
+        serial_data = self.coordinator.data.get(self._serial)
         if serial_data is None:
             return False
-        return self._coordinator.inverter_cloud_available(self._serial) and serial_data.get(
+        return self.coordinator.inverter_cloud_available(self._serial) and serial_data.get(
             AlphaESSNames.ScheduleFlagsEnabled
         ) is not None
 
@@ -108,7 +107,6 @@ class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
     def __init__(self, coordinator, serial, config, description, ev_serial=None, extra=False, device_info=None):
         super().__init__(coordinator)
         self.entity_description = description
-        self._coordinator = coordinator
         self._serial = serial
         self._ev_serial = ev_serial
         self._direction = description.direction
@@ -120,19 +118,19 @@ class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         """Return readiness to execute EV command."""
-        if self._coordinator.get_ev_charger_status_raw(self._serial, self._ev_serial if self._extra else None) is None:
+        if self.coordinator.get_ev_charger_status_raw(self._serial, self._ev_serial if self._extra else None) is None:
             return None
 
-        return self._coordinator.can_control_ev(self._serial, self._direction, self._ev_serial if self._extra else None)
+        return self.coordinator.can_control_ev(self._serial, self._direction, self._ev_serial if self._extra else None)
 
     @property
     def available(self) -> bool:
         """Readiness sensors require cloud EV data."""
         if not self.coordinator.last_update_success:
             return False
-        if not self._coordinator.inverter_cloud_available(self._serial):
+        if not self.coordinator.inverter_cloud_available(self._serial):
             return False
         if self._extra:
-            return self._ev_serial in self._coordinator.extra_chargers.get(self._serial, {})
-        serial_data = self._coordinator.data.get(self._serial, {})
+            return self._ev_serial in self.coordinator.extra_chargers.get(self._serial, {})
+        serial_data = self.coordinator.data.get(self._serial, {})
         return serial_data.get("EV Charger S/N") is not None

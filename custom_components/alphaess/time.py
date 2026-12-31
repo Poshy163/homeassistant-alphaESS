@@ -83,7 +83,6 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
     def __init__(self, coordinator, serial, config, description, device_info=None):
         super().__init__(coordinator)
         self.entity_description = description
-        self._coordinator = coordinator
         self._serial = serial
         self._coordinator_key = description.coordinator_key
         self._attr_device_info = device_info
@@ -106,11 +105,11 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
         value then reads as a lost edit — to a person and to an automation that
         writes one half at a time and reads it back.
         """
-        data = self._coordinator.data.get(self._serial, {})
+        data = self.coordinator.data.get(self._serial, {})
         value = _parse_time(data.get(self._coordinator_key))
         if value is None:
             return None
-        if self._coordinator.is_schedule_field_staged(
+        if self.coordinator.is_schedule_field_staged(
             self._serial, self._coordinator_key
         ):
             return value
@@ -142,7 +141,7 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
         try:
             # The coordinator key is "<side>_<api field>", e.g. charge_timeChaf1.
             side, _, field = self._coordinator_key.partition("_")
-            self._coordinator.stage_schedule_change(self._serial, **{side: {field: time_str}})
+            self.coordinator.stage_schedule_change(self._serial, **{side: {field: time_str}})
         except Exception:
             _LOGGER.exception("Failed to stage time for %s, reverting", self._coordinator_key)
             self._attr_native_value = previous_value
@@ -152,12 +151,4 @@ class AlphaTime(CoordinatorEntity, TimeEntity):
     @property
     def available(self) -> bool:
         """Time controls require the cloud API and a usable schedule store."""
-        if (
-            not self.coordinator.last_update_success
-            or self._serial not in self._coordinator.data
-        ):
-            return False
-        return (
-            self._coordinator.inverter_cloud_available(self._serial)
-            and self._coordinator.can_modify_time_controls(self._serial)
-        )
+        return self.coordinator.last_update_success and self.coordinator.can_stage_schedule(self._serial)

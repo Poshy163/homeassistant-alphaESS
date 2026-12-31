@@ -42,6 +42,7 @@ from custom_components.alphaess.time import AlphaTime
 from custom_components.alphaess.time import async_setup_entry as time_setup
 
 from .conftest import CHARGER_INFO, FakeAddEntities, FakeEntry
+from .test_periodic_schedule import _entity_data, _legacy_charge, _legacy_discharge
 
 SERIAL = "AL1000021000123"
 
@@ -73,21 +74,17 @@ DOCUMENTED_ENTITY_IDS = {
 
 def _complete_schedule_data() -> dict:
     """Return the complete entity schedule view required before staging edits."""
-    return {
-        "Model": "SMILE5-INV",
-        AlphaESSNames.batHighCap: 90,
-        "gridCharge": 1,
-        "charge_timeChaf1": "01:00",
-        "charge_timeChae1": "05:00",
-        "charge_timeChaf2": "00:00",
-        "charge_timeChae2": "00:00",
-        AlphaESSNames.batUseCap: 20,
-        "ctrDis": 1,
-        "discharge_timeDisf1": "17:00",
-        "discharge_timeDise1": "21:00",
-        "discharge_timeDisf2": "00:00",
-        "discharge_timeDise2": "00:00",
-    }
+    return {"Model": "SMILE5-INV", **_entity_data(_legacy_charge(), _legacy_discharge(), poinv=None)}
+
+
+def _seed_legacy(coordinator, *, charge=None, discharge=None):
+    coordinator._periodic_readable[SERIAL] = False
+    coordinator._cache_legacy_state(
+        SERIAL, {"charge": charge or _legacy_charge(), "discharge": discharge or _legacy_discharge()},
+        expected_revision=0,
+    )
+    coordinator.data.setdefault(SERIAL, {"Model": "SMILE5-INV"})
+    coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
 
 
 def _seed_periodic(coordinator) -> None:
@@ -461,8 +458,7 @@ class TestSwitchEntity:
 
         # A definitive 6017 read switches to the legacy backup view, which
         # the complete polled data supports; write-denied stays fail-closed.
-        coordinator._periodic_readable[SERIAL] = False
-        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
+        _seed_legacy(coordinator)
         assert switch.available is True
         coordinator._periodic_readable[SERIAL] = True
         coordinator._periodic_write_denied.add(SERIAL)
@@ -667,8 +663,7 @@ class TestTimeEntity:
 
         # A definitive 6017 read switches to the legacy backup view, which
         # the complete polled data supports; write-denied stays fail-closed.
-        coordinator._periodic_readable[SERIAL] = False
-        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
+        _seed_legacy(coordinator)
         assert entity.available is True
         coordinator._periodic_readable[SERIAL] = True
         coordinator._periodic_write_denied.add(SERIAL)
@@ -694,13 +689,7 @@ class TestRecordedScheduleFlagsBinarySensor:
         self, make_coordinator
     ):
         coordinator = make_coordinator()
-        data = _complete_schedule_data()
-        data["gridCharge"] = 0
-        data["ctrDis"] = 0
-        coordinator.data = {SERIAL: data}
-        coordinator._periodic_readable[SERIAL] = False
-        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
-        coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
+        _seed_legacy(coordinator, charge=_legacy_charge(enabled=0), discharge=_legacy_discharge(enabled=0))
 
         entity = self._make(coordinator)
         assert entity.available is True
@@ -710,12 +699,7 @@ class TestRecordedScheduleFlagsBinarySensor:
         self, make_coordinator
     ):
         coordinator = make_coordinator()
-        data = _complete_schedule_data()
-        data["ctrDis"] = 0
-        coordinator.data = {SERIAL: data}
-        coordinator._periodic_readable[SERIAL] = False
-        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
-        coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
+        _seed_legacy(coordinator, discharge=_legacy_discharge(enabled=0))
 
         assert self._make(coordinator).is_on is True
 
@@ -793,13 +777,7 @@ class TestScheduleFlagsDoNotGateEditing:
 
     @staticmethod
     def _seed_legacy_zero(coordinator):
-        data = _complete_schedule_data()
-        data["gridCharge"] = 0
-        data["ctrDis"] = 0
-        coordinator.data = {SERIAL: data}
-        coordinator._periodic_readable[SERIAL] = False
-        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
-        coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
+        _seed_legacy(coordinator, charge=_legacy_charge(enabled=0), discharge=_legacy_discharge(enabled=0))
         return coordinator
 
     @staticmethod
@@ -814,7 +792,6 @@ class TestScheduleFlagsDoNotGateEditing:
         coordinator = self._seed_legacy_zero(make_coordinator())
 
         assert coordinator.can_stage_schedule(SERIAL) is True
-        assert coordinator.can_modify_time_controls(SERIAL) is True
         coordinator.stage_schedule_change(
             SERIAL,
             charge={"gridCharge": 1, "timeChaf1": "02:00"},
@@ -837,7 +814,6 @@ class TestScheduleFlagsDoNotGateEditing:
         coordinator = self._seed_periodic_zero(make_coordinator())
 
         assert coordinator.can_stage_schedule(SERIAL) is True
-        assert coordinator.can_modify_time_controls(SERIAL) is True
         coordinator.stage_schedule_change(
             SERIAL,
             charge={"timeChaf1": "02:00"},
@@ -918,7 +894,7 @@ class TestScheduleFlagsDoNotGateEditing:
             if item.coordinator_key == "gridCharge"
         )
 
-        assert coordinator.can_modify_time_controls(SERIAL) is False
+        assert coordinator.can_stage_schedule(SERIAL) is False
         switch = AlphaSwitch(
             coordinator, SERIAL, FakeEntry(), switch_description
         )
@@ -1290,14 +1266,9 @@ class TestUnsetSlotDisplay:
 
     def test_period_sensors_show_not_set(self, make_coordinator):
         coordinator = make_coordinator()
-        data = _complete_schedule_data()
-        data["charge_timeChaf1"] = "11:00"
-        data["charge_timeChae1"] = "14:00"
-        data["ctrDis"] = 0
-        coordinator.data = {SERIAL: data}
-        coordinator._periodic_readable[SERIAL] = False
-        coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
-        coordinator._overlay_schedule_view(SERIAL, coordinator.data[SERIAL])
+        _seed_legacy(
+            coordinator, charge=_legacy_charge(begin1="11:00", end1="14:00"), discharge=_legacy_discharge(enabled=0),
+        )
 
         assert coordinator.data[SERIAL][AlphaESSNames.ChargeTime1] == (
             "11:00 - 14:00"

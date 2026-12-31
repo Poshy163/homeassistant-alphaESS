@@ -13,6 +13,9 @@ from custom_components.alphaess.coordinator import (
 )
 from custom_components.alphaess.enums import AlphaESSNames
 
+from .test_legacy_schedule_on_null import system as system
+from .test_periodic_schedule import SERIAL, _legacy_charge, _legacy_discharge
+
 
 @pytest.fixture
 def parser() -> InverterDataParser:
@@ -161,35 +164,25 @@ class TestParseSummaryData:
         assert data[AlphaESSNames.SelfSufficiency] is None
 
 
-class TestBackupScheduleParsers:
-    """The legacy two-slot parsers feed entity data in backup mode only."""
+class TestLegacyScheduleDisplay:
+    """Exercise both slots through a complete poll and the shared schedule view."""
 
-    def test_charge_config(self, parser):
-        data = parser.parse_charge_config(
-            {
-                "gridCharge": 1,
-                "batHighCap": 95,
-                "timeChaf1": "01:00",
-                "timeChae1": "05:00",
-            }
-        )
+    async def test_charge_config(self, system, mock_api):
+        mock_api.getChargeConfigInfo.return_value = _legacy_charge(limit=95)
+        data = (await system._async_update_data())[SERIAL]
         assert data["gridCharge"] == 1
         assert data[AlphaESSNames.batHighCap] == 95
         assert data[AlphaESSNames.ChargeTime1] == "01:00 - 05:00"
-        # An unused slot (start == end, or missing) reads as "Not set"
+        # An unused slot (start == end) reads as "Not set"
         # instead of a zero-length midnight window.
         assert data[AlphaESSNames.ChargeTime2] == "Not set"
         assert data["charge_timeChaf1"] == "01:00"
 
-    def test_discharge_config(self, parser):
-        data = parser.parse_discharge_config(
-            {
-                "ctrDis": 0,
-                "batUseCap": 15,
-                "timeDisf2": "20:00",
-                "timeDise2": "23:00",
-            }
+    async def test_discharge_config(self, system, mock_api):
+        mock_api.getDisChargeConfigInfo.return_value = _legacy_discharge(
+            enabled=0, limit=15, begin1="00:00", end1="00:00", begin2="20:00", end2="23:00",
         )
+        data = (await system._async_update_data())[SERIAL]
         assert data["ctrDis"] == 0
         assert data[AlphaESSNames.batUseCap] == 15
         assert data[AlphaESSNames.DischargeTime1] == "Not set"

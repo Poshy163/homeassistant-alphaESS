@@ -45,34 +45,27 @@ from custom_components.alphaess.switch import AlphaSwitch
 from custom_components.alphaess.time import AlphaTime
 
 from .conftest import CHARGER_INFO, FakeEntry
+from .test_periodic_schedule import _entity_data, _legacy_charge, _legacy_discharge
 
 SERIAL = "AL1000021000123"
 
 
-def _complete_schedule_data() -> dict:
-    """Return the complete entity schedule view required before staging edits."""
+def _two_slot_schedule() -> dict:
     return {
-        "Model": "SMILE5-INV",
-        AlphaESSNames.batHighCap: 90,
-        "gridCharge": 1,
-        "charge_timeChaf1": "01:00",
-        "charge_timeChae1": "05:00",
-        "charge_timeChaf2": "06:00",
-        "charge_timeChae2": "07:00",
-        AlphaESSNames.batUseCap: 20,
-        "ctrDis": 1,
-        "discharge_timeDisf1": "17:00",
-        "discharge_timeDise1": "21:00",
-        "discharge_timeDisf2": "22:00",
-        "discharge_timeDise2": "23:00",
+        "charge": _legacy_charge(begin2="06:00", end2="07:00"),
+        "discharge": _legacy_discharge(begin2="22:00", end2="23:00"),
     }
+
+
+def _complete_schedule_data() -> dict:
+    return {"Model": "SMILE5-INV", **_entity_data(**_two_slot_schedule(), poinv=None)}
 
 
 def _seed_periodic_unreadable(coordinator) -> None:
     """Seed entity data for a system whose periodic read answered 6017."""
     coordinator.data = {SERIAL: _complete_schedule_data()}
     coordinator._periodic_readable[SERIAL] = False
-    coordinator._cache_legacy_state(SERIAL, coordinator.data[SERIAL], expected_revision=0)
+    coordinator._cache_legacy_state(SERIAL, _two_slot_schedule(), expected_revision=0)
 
 
 def _periodic_schedule() -> dict:

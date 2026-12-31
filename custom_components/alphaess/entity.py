@@ -4,9 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from homeassistant.components.binary_sensor import BinarySensorEntityDescription
-from homeassistant.components.button import ButtonEntityDescription
-from homeassistant.components.number import NumberEntityDescription
-from homeassistant.components.sensor import SensorEntityDescription
 from homeassistant.components.switch import SwitchEntityDescription
 from homeassistant.components.time import TimeEntityDescription
 from homeassistant.config_entries import ConfigEntry
@@ -45,25 +42,10 @@ def configure_entity_identity(
 
 
 @dataclass(frozen=True)
-class AlphaESSSensorDescription(SensorEntityDescription):
-    """Class to describe an AlphaESS sensor."""
-
-
-@dataclass(frozen=True)
-class AlphaESSButtonDescription(ButtonEntityDescription):
-    """Class to describe an AlphaESS Button."""
-
-
-@dataclass(frozen=True)
 class AlphaESSBinarySensorDescription(BinarySensorEntityDescription):
     """Class to describe an AlphaESS Binary Sensor."""
 
     direction: int | None = None
-
-
-@dataclass(frozen=True)
-class AlphaESSNumberDescription(NumberEntityDescription):
-    """Class to describe an AlphaESS Number."""
 
 
 @dataclass(frozen=True)

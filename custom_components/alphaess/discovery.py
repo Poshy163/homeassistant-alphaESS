@@ -13,6 +13,7 @@ from homeassistant.helpers import entity_registry as er
 
 from .const import CONF_SERIAL_NUMBER, DOMAIN, SUBENTRY_TYPE_INVERTER
 from .device import async_migrate_charger_devices, logger_metadata
+from .enums import EV_CONNECTOR_POWER_KEYS
 from .enums import AlphaESSNames as N
 
 if TYPE_CHECKING:
@@ -20,7 +21,6 @@ if TYPE_CHECKING:
     from .coordinator import AlphaESSDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
-_CONNECTORS = (N.ElectricVehiclePowerOne, N.ElectricVehiclePowerTwo, N.ElectricVehiclePowerThree, N.ElectricVehiclePowerFour)
 _PRIMARY_ENTITIES = {
     "button": (N.startcharging, N.stopcharging),
     "binary_sensor": (N.canstartcharging, N.canstopcharging),
@@ -62,7 +62,7 @@ def topology(coordinator: AlphaESSDataUpdateCoordinator) -> tuple:
     return tuple(
         (serial, data.get("Model"), data.get(N.evchargersn), data.get(N.evchargermodel),
          tuple((sn, values.get(N.evchargermodel)) for sn, values in coordinator.extra_chargers.get(serial, {}).items()),
-         tuple(data.get(k) is not None for k in _CONNECTORS), data.get(N.localIP), data.get(N.softwareVersion),
+         tuple(data.get(k) is not None for k in EV_CONNECTOR_POWER_KEYS), data.get(N.localIP), data.get(N.softwareVersion),
          data.get(N.hardwareVersion), data.get(N.deviceStatus) is not None)
         for serial, data in coordinator.data.items()
     )

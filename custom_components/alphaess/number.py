@@ -116,7 +116,6 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
     def __init__(self, coordinator, serial, config, full_number_supported_states, device_info=None):
         super().__init__(coordinator)
         self.entity_description = full_number_supported_states
-        self._coordinator = coordinator
         self._serial = serial
         self.key = full_number_supported_states.key
         self._name = full_number_supported_states.name
@@ -137,7 +136,7 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
 
     async def async_added_to_hass(self):
         await super().async_added_to_hass()
-        coordinator_value = self._coordinator.data.get(self._serial, {}).get(self.key)
+        coordinator_value = self.coordinator.data.get(self._serial, {}).get(self.key)
         if coordinator_value is not None:
             self._attr_native_value = float(coordinator_value)
             self.save_value(self._attr_native_value)
@@ -169,7 +168,7 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
         setting_key = _NUMBER_SETTING_KEYS.get(self.key)
         if setting_key is None:
             return
-        self._coordinator.set_number_setting(self._serial, setting_key, value)
+        self.coordinator.set_number_setting(self._serial, setting_key, value)
         _LOGGER.debug(
             "Saved %s=%s for %s on coordinator", setting_key, value, self._serial,
         )
@@ -185,7 +184,7 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
         # times the user is still editing.
         try:
             side, field = _SCHEDULE_NUMBER_FIELDS[self.key]
-            self._coordinator.stage_schedule_change(
+            self.coordinator.stage_schedule_change(
                 self._serial, **{side: {field: value}},
             )
         except Exception:
@@ -198,7 +197,7 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
             if previous_value is None:
                 setting_key = _NUMBER_SETTING_KEYS.get(self.key)
                 if setting_key is not None:
-                    self._coordinator.clear_number_setting(self._serial, setting_key)
+                    self.coordinator.clear_number_setting(self._serial, setting_key)
             else:
                 self.save_value(previous_value)
             self.async_write_ha_state()
@@ -206,7 +205,7 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
 
     def _handle_coordinator_update(self) -> None:
         """Follow the committed or draft schedule, including Discard."""
-        data = self._coordinator.data.get(self._serial, {})
+        data = self.coordinator.data.get(self._serial, {})
         if self.key in data:
             value = data[self.key]
             self._attr_native_value = float(value) if value is not None else None
@@ -223,18 +222,12 @@ class AlphaNumber(CoordinatorEntity, RestoreNumber):
         """
         if (
             not self.coordinator.last_update_success
-            or self._serial not in self._coordinator.data
+            or self._serial not in self.coordinator.data
         ):
             return False
         if self.key in _PERIODIC_POWER_KEYS:
-            return (
-                self._coordinator.inverter_cloud_available(self._serial)
-                and self._coordinator.is_periodic_schedule_readable(self._serial)
-            )
-        return (
-            self._coordinator.inverter_cloud_available(self._serial)
-            and self._coordinator.can_modify_time_controls(self._serial)
-        )
+            return self.coordinator.is_periodic_schedule_readable(self._serial)
+        return self.coordinator.can_stage_schedule(self._serial)
 
 
 class AlphaBackupReserveNumber(CoordinatorEntity, NumberEntity):
@@ -276,7 +269,6 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
     def __init__(self, coordinator, serial, config, description, ev_serial=None, device_info=None):
         super().__init__(coordinator)
         self.entity_description = description
-        self._coordinator = coordinator
         self._serial = serial
         self._ev_serial = ev_serial
         self._attr_device_info = device_info
@@ -285,7 +277,7 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
     @property
     def native_value(self) -> float | None:
         """Return the current value from coordinator data."""
-        data = self._coordinator.data.get(self._serial, {})
+        data = self.coordinator.data.get(self._serial, {})
         value = data.get(AlphaESSNames.evcurrentsetting)
         if value is not None:
             return float(value)
@@ -294,7 +286,7 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Set EV charger current via API."""
         try:
-            await self._coordinator.set_ev_charger_current(self._serial, int(value))
+            await self.coordinator.set_ev_charger_current(self._serial, int(value))
         except AlphaESSApiError as err:
             # A raw library exception reaches the frontend as "Unknown error";
             # keep the API's return code and explanation visible.
@@ -312,11 +304,11 @@ class AlphaEVNumber(CoordinatorEntity, NumberEntity):
     @property
     def available(self) -> bool:
         """EV charger controls require cloud API to function."""
-        serial_data = self._coordinator.data.get(self._serial)
+        serial_data = self.coordinator.data.get(self._serial)
         if not self.coordinator.last_update_success or serial_data is None:
             return False
         return (
-            self._coordinator.inverter_cloud_available(self._serial)
-            and self._coordinator.has_ev_chargers(self._serial)
+            self.coordinator.inverter_cloud_available(self._serial)
+            and self.coordinator.has_ev_chargers(self._serial)
             and serial_data.get(AlphaESSNames.evchargersn) in (None, self._ev_serial)
         )

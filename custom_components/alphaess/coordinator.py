@@ -60,7 +60,7 @@ from .energy import (
     query_date,
     reset_time,
 )
-from .enums import AlphaESSNames
+from .enums import EV_CONNECTOR_POWER_KEYS, AlphaESSNames
 
 # Core 2026.12 distinguishes transport loss from invalid response data.
 _Unreachable = getattr(ha_coordinator, "UpdateFailedUnreachable", UpdateFailed)
@@ -510,53 +510,11 @@ class InverterDataParser:
             data[getattr(AlphaESSNames, f"GridIOL{i}")] = self.dp.measurement(grid_details, f"pmeterL{i}")
 
         # EV power data
-        for i, connector in enumerate(("One", "Two", "Three", "Four"), 1):
+        for i, key in enumerate(EV_CONNECTOR_POWER_KEYS, 1):
             ev_power = self.dp.measurement(ev_details, f"ev{i}Power")
             if ev_power is not None:
-                data[getattr(AlphaESSNames, f"ElectricVehiclePower{connector}")] = ev_power
+                data[key] = ev_power
 
-        return data
-
-    def parse_charge_config(self, config: dict) -> dict[str, Any]:
-        """Parse the legacy charge configuration (backup mode only)."""
-        data: dict[str, Any] = {
-            "gridCharge": self.dp.safe_get(config, "gridCharge"),
-            AlphaESSNames.batHighCap: self.dp.safe_get(config, "batHighCap"),
-        }
-
-        time_start_1 = self.dp.safe_get(config, "timeChaf1")
-        time_end_1 = self.dp.safe_get(config, "timeChae1")
-        time_start_2 = self.dp.safe_get(config, "timeChaf2")
-        time_end_2 = self.dp.safe_get(config, "timeChae2")
-
-        data[AlphaESSNames.ChargeTime1] = _format_window(time_start_1, time_end_1)
-        data[AlphaESSNames.ChargeTime2] = _format_window(time_start_2, time_end_2)
-
-        data["charge_timeChaf1"] = time_start_1
-        data["charge_timeChae1"] = time_end_1
-        data["charge_timeChaf2"] = time_start_2
-        data["charge_timeChae2"] = time_end_2
-        return data
-
-    def parse_discharge_config(self, config: dict) -> dict[str, Any]:
-        """Parse the legacy discharge configuration (backup mode only)."""
-        data: dict[str, Any] = {
-            "ctrDis": self.dp.safe_get(config, "ctrDis"),
-            AlphaESSNames.batUseCap: self.dp.safe_get(config, "batUseCap"),
-        }
-
-        time_start_1 = self.dp.safe_get(config, "timeDisf1")
-        time_end_1 = self.dp.safe_get(config, "timeDise1")
-        time_start_2 = self.dp.safe_get(config, "timeDisf2")
-        time_end_2 = self.dp.safe_get(config, "timeDise2")
-
-        data[AlphaESSNames.DischargeTime1] = _format_window(time_start_1, time_end_1)
-        data[AlphaESSNames.DischargeTime2] = _format_window(time_start_2, time_end_2)
-
-        data["discharge_timeDisf1"] = time_start_1
-        data["discharge_timeDise1"] = time_end_1
-        data["discharge_timeDisf2"] = time_start_2
-        data["discharge_timeDise2"] = time_end_2
         return data
 
 
@@ -1546,33 +1504,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         return "charge" in cached and "discharge" in cached
 
     @staticmethod
-    def _legacy_state_from_data(
-        data: dict[str, Any],
-    ) -> dict[str, dict[str, Any]] | None:
-        """Return a complete legacy snapshot, or None when a poll was incomplete."""
-        state = {
-            "charge": {
-                "batHighCap": data.get(AlphaESSNames.batHighCap),
-                "gridCharge": data.get("gridCharge"),
-                "timeChaf1": data.get("charge_timeChaf1"),
-                "timeChae1": data.get("charge_timeChae1"),
-                "timeChaf2": data.get("charge_timeChaf2"),
-                "timeChae2": data.get("charge_timeChae2"),
-            },
-            "discharge": {
-                "batUseCap": data.get(AlphaESSNames.batUseCap),
-                "ctrDis": data.get("ctrDis"),
-                "timeDisf1": data.get("discharge_timeDisf1"),
-                "timeDise1": data.get("discharge_timeDise1"),
-                "timeDisf2": data.get("discharge_timeDisf2"),
-                "timeDise2": data.get("discharge_timeDise2"),
-            },
-        }
-        if any(value is None for side in state.values() for value in side.values()):
-            return None
-        return state
-
-    @staticmethod
     def _normalise_legacy_side(side: str, payload: Any) -> dict[str, Any]:
         """Validate one full legacy GET response without inventing defaults."""
         fields = {
@@ -1612,7 +1543,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     def _cache_legacy_state(
         self,
         serial: str,
-        data: dict[str, Any],
+        state: dict[str, dict[str, Any]] | None,
         *,
         expected_revision: int,
     ) -> None:
@@ -1623,7 +1554,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 serial,
             )
             return
-        state = self._legacy_state_from_data(data)
         if state is not None:
             self._legacy_schedules[serial] = deepcopy(state)
             self._legacy_refresh_required.discard(serial)
@@ -1765,12 +1695,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             "usable yet for this system"
         )
 
-    def _schedule_entity_state(self, serial: str) -> dict[str, dict[str, Any]]:
-        """Return an open draft or the latest committed schedule view."""
-        if serial in self._schedule_drafts:
-            return deepcopy(self._schedule_drafts[serial])
-        return self._committed_schedule_entity_state(serial)
-
     @staticmethod
     def _put_schedule_state(data: dict[str, Any], state: dict[str, dict[str, Any]]) -> None:
         """Overlay the authoritative/draft schedule onto coordinator entity data."""
@@ -1810,17 +1734,17 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def _overlay_schedule_view(self, serial: str, data: dict[str, Any]) -> None:
         """Keep drafts/periodic state from being reset by a stale legacy poll."""
+        state = self._schedule_drafts.get(serial)
         try:
             if (
-                serial in self._schedule_draft_conflicts
+                state is None
+                or serial in self._schedule_draft_conflicts
                 or (serial in self._schedule_draft_base_periodic and not self.has_periodic_schedule_snapshot(serial))
                 or (serial in self._schedule_draft_base_legacy and not self.is_legacy_backup_active(serial))
             ):
                 # Keep the draft for conflict detection or discard. Display
                 # the fresh store when it is different from the draft's base.
                 state = self._committed_schedule_entity_state(serial)
-            else:
-                state = self._schedule_entity_state(serial)
         except ScheduleWriteError:
             # A 6017 backup can confirm one switch before both legacy stores
             # have been read. Expose only the known flag, without enabling edits.
@@ -1841,7 +1765,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """
         state = (
             self.get_periodic_read_state(serial),
-            self.can_modify_time_controls(serial),
+            self.can_stage_schedule(serial),
         )
         if self._schedule_state_logged.get(serial) == state:
             return
@@ -1917,7 +1841,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 "backup endpoints have no power field"
             )
         if serial not in self._schedule_drafts:
-            self._schedule_drafts[serial] = self._schedule_entity_state(serial)
+            self._schedule_drafts[serial] = self._committed_schedule_entity_state(serial)
             self._schedule_draft_dirty[serial] = {"charge": set(), "discharge": set()}
             if readable is True:
                 self._schedule_draft_base_periodic[serial] = deepcopy(
@@ -2118,10 +2042,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             )
             return None if value is None else int(value)
         return None
-
-    def can_modify_time_controls(self, serial: str) -> bool:
-        """Return whether the timed-schedule editing surfaces should be live."""
-        return self.can_stage_schedule(serial)
 
     def can_reset_schedule(self, serial: str) -> bool:
         """Return whether Reset Charge/Discharge can possibly succeed.
@@ -3334,7 +3254,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     await self._fetch_power(serial, inverter)
                 values = self._parse_inverter_data(inverter)
                 if self._should_read_legacy_schedule(serial):
-                    self._cache_legacy_state(serial, values, expected_revision=revision)
+                    self._cache_legacy_state(serial, inverter.get("LegacySchedule"), expected_revision=revision)
                 self._overlay_schedule_view(serial, values)
                 self.data[serial] = values
                 if not self.startup_pending:
@@ -3390,8 +3310,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         if unit["minv"] not in LOWER_INVERTER_API_CALL_LIST:
             for key in self.parser.parse_power_data({}):
                 values.pop(key, None)
-            for number in ("One", "Two", "Three", "Four"):
-                values.pop(getattr(AlphaESSNames, f"ElectricVehiclePower{number}"), None)
+            for key in EV_CONNECTOR_POWER_KEYS:
+                values.pop(key, None)
             if unit["LastPower"]:
                 values.update(unit["LastPower"])
         for key in self.parser.parse_energy_data({}):
@@ -3510,6 +3430,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """
         draft = self._schedule_drafts.get(serial)
         dirty = self._schedule_draft_dirty.get(serial) or {}
+        can_stage = self.can_stage_schedule(serial)
         now = time_mod.monotonic()
 
         def _cooldown(store: dict[str, float]) -> float | None:
@@ -3536,8 +3457,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 "recorded_schedule_flags_enabled": (
                     self.recorded_schedule_flags_enabled(serial)
                 ),
-                "can_stage_schedule": self.can_stage_schedule(serial),
-                "can_modify_time_controls": self.can_modify_time_controls(serial),
+                "can_stage_schedule": can_stage,
+                "can_modify_time_controls": can_stage,
                 "can_reset_schedule": self.can_reset_schedule(serial),
                 "assume_schedule_flags_enabled": self.assume_schedule_flags_enabled,
             },
@@ -3716,6 +3637,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         if not self.startup_pending:
             await self._fetch_totals(serial, unit)
 
+        # Carry the complete pair through the power sweep. Only the final
+        # revision check can decide whether this poll may replace the cache.
+        unit["LegacySchedule"] = None
         legacy_schedule = self._should_read_legacy_schedule(serial)
         reserve = self.reserve_enabled(serial)
         if legacy_schedule or reserve:
@@ -3725,11 +3649,11 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 discharge = await self._read_channel(self.api.getDisChargeConfigInfo, serial)
                 if legacy_schedule:
                     try:
-                        unit["ChargeConfig"] = self._normalise_legacy_side("charge", charge)
-                        unit["DisChargeConfig"] = self._normalise_legacy_side("discharge", discharge)
+                        unit["LegacySchedule"] = {
+                            "charge": self._normalise_legacy_side("charge", charge),
+                            "discharge": self._normalise_legacy_side("discharge", discharge),
+                        }
                     except ScheduleWriteError as err:
-                        unit.pop("ChargeConfig", None)
-                        unit.pop("DisChargeConfig", None)
                         _LOGGER.debug("Incomplete legacy settings for %s: %s", serial, err)
                 if reserve:
                     try:
@@ -3740,12 +3664,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                         self._backup_reserves[serial] = config["batUseCap"]
 
         await self._fetch_ev_data(serial, unit)
-
-        if not self._should_read_legacy_schedule(serial):
-            # A concurrent pre-write GET can change the selected store while
-            # telemetry is fetched. Discard any obsolete legacy projection.
-            unit.pop("ChargeConfig", None)
-            unit.pop("DisChargeConfig", None)
         return unit
 
     async def _fetch_per_inverter_local_data(self, data: dict[str, dict]) -> None:
@@ -3816,14 +3734,4 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 data.update(readings)
         if invertor.get("minv") in LOWER_INVERTER_API_CALL_LIST and invertor.get("LimitedSOC") is not None:
             data[AlphaESSNames.StateOfCharge] = invertor["LimitedSOC"]
-
-        # Schedule configuration (times, cutoffs, enable flags, Charging
-        # Range) is owned by _put_schedule_state via the periodic overlay.
-        # In legacy backup mode the polled two-slot stores feed the same keys.
-        # Both are validated together, so neither is present without the other.
-        charge_config, discharge_config = invertor.get("ChargeConfig"), invertor.get("DisChargeConfig")
-        if charge_config and discharge_config:
-            data.update(self.parser.parse_charge_config(charge_config))
-            data.update(self.parser.parse_discharge_config(discharge_config))
-            data[AlphaESSNames.ChargeRange] = f"{discharge_config['batUseCap']}% - {charge_config['batHighCap']}%"
         return data

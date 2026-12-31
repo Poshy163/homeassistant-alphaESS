@@ -1,17 +1,17 @@
 from dataclasses import replace
 
+from homeassistant.components.button import ButtonEntityDescription as AlphaESSButtonDescription
+from homeassistant.components.number import NumberEntityDescription as AlphaESSNumberDescription
 from homeassistant.components.number import NumberMode
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorStateClass,
 )
+from homeassistant.components.sensor import SensorEntityDescription as AlphaESSSensorDescription
 from homeassistant.const import CURRENCY_DOLLAR, EntityCategory, UnitOfEnergy, UnitOfMass, UnitOfPower, UnitOfRatio
 
 from .entity import (
     AlphaESSBinarySensorDescription,
-    AlphaESSButtonDescription,
-    AlphaESSNumberDescription,
-    AlphaESSSensorDescription,
     AlphaESSSwitchDescription,
     AlphaESSTimeDescription,
 )

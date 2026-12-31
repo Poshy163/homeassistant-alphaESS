@@ -170,8 +170,7 @@ async def test_number_reads_live_value_and_never_overlays_periodic_state(reserve
     assert not number.available
     await reserve.async_probe_periodic_readable(SERIAL)
     polled = await reserve._fetch_inverter_data(SERIAL, {"minv": "SMILE-G3"})
-    assert "DisChargeConfig" not in polled
-    assert "ChargeConfig" not in polled
+    assert polled["LegacySchedule"] is None
     assert number.available
     assert number.native_value == 10
     await number.async_set_native_value(10)
