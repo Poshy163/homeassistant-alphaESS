@@ -486,7 +486,7 @@ class TestServices:
         mock_hass.config_entries.async_get_entry.return_value = first
         assert services._resolve_entry_for_export(mock_hass, {"serial": SERIAL, "config_entry_id": "one"}) is first
 
-    @pytest.mark.parametrize("soc", (10, 100))
+    @pytest.mark.parametrize("soc", (10, 100, 80.0, "90"))
     @pytest.mark.parametrize(
         ("schema", "data_factory", "field"),
         (
@@ -505,9 +505,10 @@ class TestServices:
     def test_battery_soc_schema_accepts_10_to_100(
         self, schema, data_factory, field, soc
     ):
-        assert schema(data_factory(soc))[field] == soc
+        result = schema(data_factory(soc))[field]
+        assert type(result) is int and result == int(soc)
 
-    @pytest.mark.parametrize("soc", (9, 101))
+    @pytest.mark.parametrize("soc", (9, 101, 80.9, 100.9, "99.9", True, float("nan"), float("inf")))
     @pytest.mark.parametrize(
         ("schema", "data_factory"),
         (
@@ -515,11 +516,31 @@ class TestServices:
             (services.SERVICE_BATTERY_DISCHARGE_SCHEMA, _discharge_service_data),
         ),
     )
-    def test_battery_soc_schema_rejects_outside_10_to_100(
+    def test_battery_soc_schema_requires_whole_percent_in_range(
         self, schema, data_factory, soc
     ):
         with pytest.raises(vol.Invalid):
             schema(data_factory(soc))
+
+    @pytest.mark.parametrize(
+        ("schema", "data_factory", "field"),
+        (
+            (services.SERVICE_BATTERY_CHARGE_SCHEMA, _charge_service_data, "cp1power"),
+            (services.SERVICE_BATTERY_CHARGE_SCHEMA, _charge_service_data, "cp2power"),
+            (services.SERVICE_BATTERY_DISCHARGE_SCHEMA, _discharge_service_data, "dp1power"),
+            (services.SERVICE_BATTERY_DISCHARGE_SCHEMA, _discharge_service_data, "dp2power"),
+        ),
+    )
+    def test_period_power_preserves_only_whole_watts_in_range(self, schema, data_factory, field):
+        data = data_factory(90)
+        assert field not in schema(data)
+        for value in (1, "1500", 14000.0, 100_000):
+            power = schema({**data, field: value})[field]
+            assert type(power) is int and power == int(value)
+        for value in (True, False, None, 0, -1, 1500.9, "1.1", 100_001, "100001", float("nan"), float("inf")):
+            with pytest.raises(vol.Invalid) as exc:
+                schema({**data, field: value})
+            assert exc.value.path == [field]
 
     async def test_unknown_serial_is_rejected_before_service_write(
         self, mock_hass, make_coordinator, mock_api

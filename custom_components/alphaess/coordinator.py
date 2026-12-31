@@ -46,15 +46,19 @@ from .const import (
     STARTUP_READ_INTERVAL_SECONDS,
     SUBENTRY_TYPE_INVERTER,
 )
-from .currency import normalize_currency_unit
+from .currency import currency_candidates, normalize_currency_unit
+from .device import inverter_serials
 from .energy import (
     DAILY_READ_ISSUE,
+    INCOME_CURRENCIES,
     INCOME_CYCLES,
     LAST_DAILY_UPDATE,
     LAST_SUMMARY_UPDATE,
     SUMMARY_DAY,
     SUMMARY_READ_ISSUE,
     async_accept_energy_day,
+    async_save_income,
+    async_setup_income,
     energy_difference,
     inverter_zone,
     query_date,
@@ -249,18 +253,10 @@ class DataProcessor:
     """Helper class for data processing utilities."""
 
     @staticmethod
-    def process_value(value: Any, default: Any = None) -> Any:
-        """Process and validate a value, returning default if empty."""
-        if value is None or (isinstance(value, str) and value.strip() == ''):
-            return default
-        return value
-
-    @staticmethod
-    def safe_get(dictionary: dict | None, key: str, default: Any = None) -> Any:
-        """Safely get a value from a dictionary."""
-        if not isinstance(dictionary, dict):
-            return default
-        return DataProcessor.process_value(dictionary.get(key), default)
+    def safe_get(dictionary: dict | None, key: str) -> Any:
+        """Treat blank metadata as missing while preserving zero and False."""
+        value = dictionary.get(key) if isinstance(dictionary, dict) else None
+        return None if isinstance(value, str) and not value.strip() else value
 
     @staticmethod
     def measurement(
@@ -312,11 +308,11 @@ class InverterDataParser:
     def parse_basic_info(self, invertor: dict) -> dict[str, Any]:
         """Parse basic inverter information."""
         return {
-            "Model": self.dp.process_value(invertor.get("minv")),
-            AlphaESSNames.mbat: self.dp.process_value(invertor.get("mbat")),
+            "Model": self.dp.safe_get(invertor, "minv"),
+            AlphaESSNames.mbat: self.dp.safe_get(invertor, "mbat"),
             AlphaESSNames.poinv: self.dp.measurement(invertor, "poinv", minimum=0),
             AlphaESSNames.popv: self.dp.measurement(invertor, "popv", minimum=0),
-            AlphaESSNames.EmsStatus: self.dp.process_value(invertor.get("emsStatus")),
+            AlphaESSNames.EmsStatus: self.dp.safe_get(invertor, "emsStatus"),
             AlphaESSNames.usCapacity: self.dp.measurement(invertor, "usCapacity", minimum=0, maximum=100),
             AlphaESSNames.surplusCobat: self.dp.measurement(invertor, "surplusCobat", minimum=0),
             AlphaESSNames.cobat: self.dp.measurement(invertor, "cobat", minimum=0),
@@ -433,13 +429,6 @@ class InverterDataParser:
             AlphaESSNames.TodayIncome: self.dp.measurement(sum_data, "todayIncome"),
         }
 
-        # moneyType is sometimes an ISO code and sometimes the symbol; the
-        # sensor named "Currency Code" should report a code either way, and so
-        # should the diagnostics download.
-        resolved = normalize_currency_unit(currency if isinstance(currency, str) else None, fallback_currency) or "Unknown"
-        data[AlphaESSNames.CurrencyCode] = resolved
-        data["Currency"] = resolved
-
         # Handle self consumption and sufficiency correctly
         self_consumption = self.dp.measurement(sum_data, "eselfConsumption", minimum=0, maximum=1)
         self_sufficiency = self.dp.measurement(sum_data, "eselfSufficiency", minimum=0, maximum=1)
@@ -447,6 +436,13 @@ class InverterDataParser:
         data[AlphaESSNames.SelfConsumption] = self_consumption * 100 if self_consumption is not None else None
         data[AlphaESSNames.SelfSufficiency] = self_sufficiency * 100 if self_sufficiency is not None else None
 
+        # Income units are fixed at discovery. An all-null placeholder must
+        # not select HA's currency before the site's first real summary.
+        resolved = None
+        if self.dp.has_measurement(data) or currency_candidates(currency):
+            resolved = normalize_currency_unit(currency, fallback_currency) or "Unknown"
+        data[AlphaESSNames.CurrencyCode] = resolved
+        data["Currency"] = resolved
         return data
 
     def parse_energy_data(self, energy_data: dict) -> dict[str, Any]:
@@ -536,11 +532,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Initialize coordinator."""
         self.alt_polling_mode = alt_polling_mode
         self._full_poll_interval = scan_interval or SCAN_INTERVAL
-        self._fast_scan_interval = fast_scan_interval or timedelta(seconds=DEFAULT_FAST_SCAN_INTERVAL_SECONDS)
-
-        # In alt mode the coordinator ticks at the fast interval;
-        # full polls happen when _full_poll_interval has elapsed.
-        effective_interval = self._fast_scan_interval if alt_polling_mode else self._full_poll_interval
+        effective_interval = self._full_poll_interval
+        if alt_polling_mode:
+            effective_interval = fast_scan_interval or timedelta(seconds=DEFAULT_FAST_SCAN_INTERVAL_SECONDS)
 
         super().__init__(
             hass,
@@ -571,7 +565,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self._last_power_update: dict[str, datetime] = {}
         self._last_daily_update: dict[str, datetime] = {}
         self._last_summary_update: dict[str, datetime] = {}
-        self._last_income_sample: dict[str, tuple[str, float]] = {}
+        # Keep the previous income across gaps in the ESS list. Reappearing
+        # under the same serial does not start a new Recorder cycle.
+        self._last_income_sample = async_setup_income(hass, entry)
+        # Monetary sensors keep their registered unit until entry reload,
+        # even when a site temporarily disappears from discovery.
+        self._income_currency: dict[str, str] = {}
+        self._currency_conflicts: set[str] = set()
         self._power_sample_time: dict[str, datetime | None] = {}
         self._power_sweep_offset = 0
         self._last_full_by_serial: dict[str, str] = {}
@@ -605,7 +605,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
         # Initialize helpers
         self.data_processor = DataProcessor()
-        self.time_helper = TimeHelper()
         self.parser = InverterDataParser(self.data_processor)
 
         # Store inverter info as instance state (no more globals)
@@ -644,6 +643,12 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self._periodic_schedules: dict[str, dict[str, Any]] = {}
         self._legacy_schedules: dict[str, dict[str, dict[str, Any]]] = {}
         self._legacy_refresh_required: set[str] = set()
+        # A service retry must not silently switch from periodic to legacy.
+        # Require a poll to publish both legacy sides before permitting it.
+        self._legacy_review_required: set[str] = set()
+        # A fresh read can change slot identities before the poll or command
+        # has notified HA. A new draft must not use those unseen targets.
+        self._unpublished_schedules: set[str] = set()
 
         # Periodic schedule (getTimeChargeBySn) readability per serial.
         # Missing = inconclusive, None = an explicit five-null response,
@@ -692,7 +697,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self._schedule_draft_dirty: dict[str, dict[str, set[str]]] = {}
         self._schedule_draft_base_periodic: dict[str, dict[str, Any]] = {}
         self._schedule_draft_base_legacy: dict[str, dict[str, dict[str, Any]]] = {}
-        self._schedule_draft_conflicts: set[str] = set()
+        self._schedule_draft_conflicts: dict[str, str] = {}
         self._schedule_draft_revisions: dict[str, int] = {}
         self._schedule_write_revisions: dict[str, int] = {}
         self._schedule_apply_in_progress: set[str] = set()
@@ -714,9 +719,14 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self.charger_device_info: dict[str | tuple[str, str], Any] = {}
         # None reserves legacy IDs when the registry cannot identify their charger.
         self.primary_chargers: dict[str, str | None] = {}
+        # Device matching is case-insensitive, but API targets and entity IDs are not.
+        self.charger_spellings: dict[str, dict[str, str | None]] = {}
+        self._ev_reserved_serials = inverter_serials(entry, ())
+        self._ev_claims: dict[str, set[str]] = {}
         self.extra_chargers: dict[str, dict[str, dict]] = {}
         self._pending_ev_targets: dict[str, set[str]] = {}
         self._ev_current_reads: set[str] = set()
+        self._ev_status_reads: dict[str, set[str]] = {}
         self.discovery_callbacks = []
 
         # Build subentry lookup for device info
@@ -826,7 +836,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     if endpoint == "remoteControlEvCharger" else self.has_ev_chargers(serial)
                 )
                 if not present:
-                    raise ScheduleConflictError("The selected AlphaESS EV charger is no longer connected to this inverter")
+                    raise ScheduleConflictError("The selected AlphaESS EV charger cannot be uniquely linked to this inverter")
             elif self.control_profile(serial) != expected_profile:
                 raise ScheduleConflictError("Battery controls changed while waiting to write to AlphaESS")
             elif expected_profile == PROFILE_SELF_CONSUMPTION_RESERVE and self.reserve_veto_active(serial):
@@ -1074,6 +1084,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def _prune_unbound_systems(self, active_serials: set[str]) -> None:
         """Drop state for systems absent from a successful ESS-list response."""
+        # A newly discovered sibling may not yet be in data during this poll.
+        self._ev_reserved_serials = inverter_serials(self.entry, active_serials)
         stale_serials = set(self.data) - active_serials
         for serial in stale_serials:
             _LOGGER.info("Removing unbound AlphaESS system %s from coordinator state", serial)
@@ -1097,21 +1109,25 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 self._last_power_update,
                 self._last_daily_update,
                 self._last_summary_update,
-                self._last_income_sample,
                 self._power_sample_time,
                 self._last_full_by_serial,
                 self._power_fresh,
                 self._cloud_by_serial,
                 self._inverter_error_count,
                 self._retry_poll_tick,
+                self._pending_ev_targets,
+                self._ev_claims,
+                self._ev_status_reads,
                 self.last_charge_update,
                 self.last_discharge_update,
             ):
                 cache.pop(serial, None)
             self._periodic_write_denied.discard(serial)
             self._legacy_refresh_required.discard(serial)
+            self._legacy_review_required.discard(serial)
+            self._unpublished_schedules.discard(serial)
             self._reserve_veto.discard(serial)
-            self._schedule_draft_conflicts.discard(serial)
+            self._schedule_draft_conflicts.pop(serial, None)
             self._multi_ev_warned.discard(serial)
             self._ev_current_reads.discard(serial)
             self.extra_chargers.pop(serial, None)
@@ -1222,16 +1238,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self._validate_periodic_periods(schedule, require_both_sides=False)
         except ScheduleWriteError:
             return False
-        for period in schedule["chargeTimeList"] + schedule["dischargeTimeList"]:
-            if not all(
-                re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", str(period[key]))
-                for key in ("beginTime", "endTime")
-            ):
-                return False
-            if schedule["executeCycleType"] == 1:
-                days = period["weeks"]
-                if not isinstance(days, list) or not all(type(day) is int and 1 <= day <= 7 for day in days):
-                    return False
         return True
 
     def backup_reserve_value(self, serial: str) -> float | None:
@@ -1396,6 +1402,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             "Control EV Charger: %s for serial: %s Direction: %s - Result: %s",
             ev_serial, serial, direction, result,
         )
+        if self.alt_polling_mode:
+            # An acknowledgement doesn't tell us the charger's actual state.
+            self._ev_status_reads.setdefault(serial, set()).add(ev_serial)
+        await self.async_request_refresh()
 
     async def reset_config(self, serial: str) -> None:
         """Reset both legacy backup stores (backup mode only).
@@ -1427,7 +1437,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         on the periodic store deleted an app-configured second period — the
         same class of app-state stomp as issue #269.
         """
-        start, end = self.time_helper.calculate_time_window(time_period, inverter_zone(self.entry, serial))
+        start, end = TimeHelper.calculate_time_window(time_period, inverter_zone(self.entry, serial))
         start_time, end_time = start.strftime("%H:%M"), end.strftime("%H:%M")
 
         await self._safe_async_apply_schedule(
@@ -1449,7 +1459,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
         Only slot 1 is written; see update_discharge.
         """
-        start, end = self.time_helper.calculate_time_window(time_period, inverter_zone(self.entry, serial))
+        start, end = TimeHelper.calculate_time_window(time_period, inverter_zone(self.entry, serial))
         start_time, end_time = start.strftime("%H:%M"), end.strftime("%H:%M")
 
         await self._safe_async_apply_schedule(
@@ -1496,7 +1506,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def is_legacy_backup_active(self, serial: str) -> bool:
         """Allow a 6017 backup unless a transition or failed read needs review."""
-        if not self._should_read_legacy_schedule(serial):
+        if serial in self._legacy_review_required or not self._should_read_legacy_schedule(serial):
             return False
         if self._periodic_readable.get(serial) is False:
             return serial not in self._legacy_refresh_required
@@ -1555,6 +1565,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             )
             return
         if state is not None:
+            if serial in self._legacy_refresh_required or self._legacy_schedules.get(serial, state) != state:
+                self._unpublished_schedules.add(serial)
             self._legacy_schedules[serial] = deepcopy(state)
             self._legacy_refresh_required.discard(serial)
         else:
@@ -1792,6 +1804,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         if serial not in self.data:
             return
         self._overlay_schedule_view(serial, self.data[serial])
+        self._unpublished_schedules.discard(serial)
         self.data[serial][AlphaESSNames.PeriodicScheduleRead] = self.get_periodic_read_state(serial)
         self._note_schedule_surface(serial)
         # A draft edit or a command is not a telemetry poll. Core's manual
@@ -1809,7 +1822,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         if not charge and not discharge:
             return
         self._require_schedule_writes(serial)
-        self._check_draft_source(serial)
+        self._check_draft_conflict(serial)
         readable = self._periodic_readable.get(serial)
         if readable is None and not self.is_legacy_backup_active(serial):
             if serial in self._periodic_readable:
@@ -1841,7 +1854,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 "backup endpoints have no power field"
             )
         if serial not in self._schedule_drafts:
-            self._schedule_drafts[serial] = self._committed_schedule_entity_state(serial)
+            state = self._committed_schedule_entity_state(serial)
+            if serial in self._unpublished_schedules:
+                raise ScheduleConflictError(
+                    "The AlphaESS schedule changed. Wait for the updated periods "
+                    "to appear and review them before editing"
+                )
+            self._schedule_drafts[serial] = state
             self._schedule_draft_dirty[serial] = {"charge": set(), "discharge": set()}
             if readable is True:
                 self._schedule_draft_base_periodic[serial] = deepcopy(
@@ -1869,8 +1888,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Return whether this inverter has unapplied schedule changes."""
         return serial in self._schedule_drafts
 
-    def _check_draft_source(self, serial: str) -> None:
-        """A hidden draft must not come back to life if its store returns."""
+    def _check_draft_conflict(self, serial: str) -> None:
+        """Keep a draft blocked once its source or period targets have changed."""
+        if self._schedule_draft_conflicts.get(serial) == "draft_periods_changed":
+            raise ScheduleConflictError(
+                "The AlphaESS schedule periods changed. Discard the pending "
+                "schedule and review the current periods before editing again"
+            )
         if serial in self._schedule_draft_conflicts:
             raise ScheduleConflictError(
                 "The AlphaESS schedule source changed. Discard the pending "
@@ -2058,7 +2082,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         self._schedule_draft_dirty.pop(serial, None)
         self._schedule_draft_base_periodic.pop(serial, None)
         self._schedule_draft_base_legacy.pop(serial, None)
-        self._schedule_draft_conflicts.discard(serial)
+        self._schedule_draft_conflicts.pop(serial, None)
         self._publish_schedule_view(serial)
 
     def discard_schedule_draft(self, serial: str) -> None:
@@ -2204,12 +2228,17 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
 
     def _record_schedule_source(self, serial: str, readable: bool | None) -> None:
         """Latch only a switch between stores, never a temporary loss of data."""
+        if readable is True:
+            self._legacy_review_required.discard(serial)
+        elif self._periodic_readable.get(serial) is True:
+            self._legacy_review_required.add(serial)
+            self._unpublished_schedules.add(serial)
         self._periodic_readable[serial] = readable
         if (
             (readable is True and serial in self._schedule_draft_base_legacy)
             or (serial in self._schedule_draft_base_periodic and self._should_read_legacy_schedule(serial))
         ):
-            self._schedule_draft_conflicts.add(serial)
+            self._schedule_draft_conflicts[serial] = "draft_source_changed"
 
     async def _read_current_periodic_schedule(self, serial: str, *, poll_read: bool = False) -> dict[str, Any]:
         """Use the same fresh response to select the store in polls and writes."""
@@ -2244,6 +2273,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             raise ScheduleWriteError("The periodic schedule returned no data")
         schedule = self._normalise_periodic_schedule(payload)
         self._record_schedule_source(serial, True)
+        if self._periodic_schedules.get(serial) != schedule:
+            self._unpublished_schedules.add(serial)
         self._periodic_schedules[serial] = schedule
         self._periodic_read_warnings.pop(serial, None)
         return schedule
@@ -2293,14 +2324,15 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         charge: dict[str, Any] | None,
         discharge: dict[str, Any] | None,
         window_start: datetime | None = None,
-    ) -> dict[str, Any]:
-        """Patch only dirty fields while preserving the full periodic resource.
+    ) -> tuple[dict[str, Any], dict[str, set[str]]]:
+        """Return the patched resource and fields whose period targets shift.
 
         Duration buttons supply the rounded start in the inverter's time zone.
         Other edits preserve the original weekly recurrence without checking it.
         """
         proposed = deepcopy(schedule)
         cycle_type = proposed["executeCycleType"]
+        shifted: dict[str, set[str]] = {}
 
         side_specs = {
             "charge": {
@@ -2367,6 +2399,12 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     elif existing is None:
                         continue
                     if begin == end:
+                        if existing is not None:
+                            # Deletion compacts this list. The cutoff also
+                            # targets the first two periods as a group.
+                            affected = shifted.setdefault(side, set())
+                            affected.update(key for key in slot_keys if int(key[-1]) >= index)
+                            affected.add(spec["limit"])
                         continue
 
                     if existing is not None:
@@ -2374,7 +2412,10 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                             window_start is not None
                             and changed_slot_keys
                             and cycle_type != PERIODIC_DAILY
-                            and window_start.isoweekday() not in (existing.get("weeks") or ())
+                            and (
+                                not isinstance(existing.get("weeks"), list)
+                                or window_start.isoweekday() not in existing["weeks"]
+                            )
                         ):
                             # Retargeting would be accepted, run on other
                             # weekdays, and do nothing now — an inert write of
@@ -2457,7 +2498,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 proposed[list_key] = managed + deepcopy(original[2:])
 
         self._validate_periodic_periods(proposed, require_both_sides=True)
-        return proposed
+        return proposed, shifted
 
     @staticmethod
     def _validate_periodic_periods(proposed: dict[str, Any], *, require_both_sides: bool) -> None:
@@ -2481,6 +2522,19 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     f"{list_key} period {position} "
                     f"({period.get('beginTime')}-{period.get('endTime')})"
                 )
+                # Preserve valid app times exactly, including overnight windows.
+                # Only HA's own edits are rounded to quarter-hour boundaries.
+                for key in ("beginTime", "endTime"):
+                    clock = period.get(key)
+                    if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", clock):
+                        raise ScheduleWriteError(f"{where} has an invalid {key}. Expected HH:mm")
+                days = period.get("weeks")
+                if proposed["executeCycleType"] == 1 and not days:
+                    raise ScheduleWriteError(f"Weekly {where} has no weekdays")
+                if days is not None and (
+                    not isinstance(days, list) or not all(type(day) is int and 1 <= day <= 7 for day in days)
+                ):
+                    raise ScheduleWriteError(f"{where} has invalid weekdays. Expected a list of integers from 1 to 7")
                 try:
                     limit = float(period["chargeLimit"])
                 except (KeyError, TypeError, ValueError, OverflowError) as err:
@@ -2520,10 +2574,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 # Home Assistant NumberEntity values arrive as floats. The
                 # upstream contract requires a JSON integer for chargePower.
                 period["chargePower"] = int(power)
-                if proposed["executeCycleType"] == 1 and not period.get("weeks"):
-                    raise ScheduleWriteError(
-                        f"Weekly {where} has no weekdays"
-                    )
 
     async def _safe_async_apply_schedule(
         self,
@@ -2539,14 +2589,20 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             return
         lock = self._schedule_locks.setdefault(serial, asyncio.Lock())
         async with lock:
-            await self._safe_async_apply_schedule_locked(
-                serial,
-                charge=charge,
-                discharge=discharge,
-                expected_periodic=None,
-                clear_all=clear_all,
-                window_start=window_start,
-            )
+            try:
+                await self._safe_async_apply_schedule_locked(
+                    serial,
+                    charge=charge,
+                    discharge=discharge,
+                    expected_periodic=None,
+                    clear_all=clear_all,
+                    window_start=window_start,
+                )
+            except (Exception, asyncio.CancelledError):
+                # Even a rejected command can have read a changed schedule.
+                if serial in self._unpublished_schedules:
+                    self._publish_schedule_view(serial)
+                raise
             # A queued Apply still needs this transaction's committed values.
             self._rebase_open_schedule_draft(serial)
             self._publish_schedule_view(serial)
@@ -2565,10 +2621,9 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """Read, conflict-check and write the schedule while holding the lock."""
         profile = self._require_schedule_writes(serial)
         if expected_periodic is not None or expected_legacy is not None:
-            self._check_draft_source(serial)
+            self._check_draft_conflict(serial)
         periodic_current: dict[str, Any] | None = None
         periodic_error: Exception | None = None
-        was_periodic = self.has_periodic_schedule_snapshot(serial)
         was_legacy_override = (
             self.get_periodic_read_state(serial) == PERIODIC_READ_EMPTY
             and self._should_read_legacy_schedule(serial)
@@ -2596,7 +2651,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 self._periodic_readable.get(serial) is False
                 and self._should_read_legacy_schedule(serial)
             ):
-                if expected_periodic is not None or was_periodic or (
+                if expected_periodic is not None or serial in self._legacy_review_required or (
                     was_legacy_override and not fresh_legacy_override
                 ):
                     raise ScheduleConflictError(
@@ -2655,7 +2710,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 "Discard the draft, review the fresh values, and try again"
             )
 
-        periodic_proposed = self._patch_periodic_schedule(
+        periodic_proposed, shifted = self._patch_periodic_schedule(
             serial, periodic_current, charge=charge, discharge=discharge,
             window_start=window_start,
         )
@@ -2757,7 +2812,18 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         # Only advance from the exact state the draft was opened against.
         # Otherwise the fresh read includes an app edit that Apply must see.
         if self._schedule_draft_base_periodic.get(serial) == periodic_current:
-            self._schedule_draft_base_periodic[serial] = deepcopy(periodic_proposed)
+            # An immediate service never consumes draft fields. Apply consumes
+            # only the values submitted before the API calls started.
+            submitted = {"charge": charge, "discharge": discharge} if expected_periodic is not None else {}
+            for side, fields in shifted.items():
+                dirty = self._schedule_draft_dirty[serial][side] & fields
+                applied = submitted.get(side) or {}
+                draft = self._schedule_drafts[serial][side]
+                if any(key not in applied or draft[key] != applied[key] for key in dirty):
+                    self._schedule_draft_conflicts[serial] = "draft_periods_changed"
+                    break
+            else:
+                self._schedule_draft_base_periodic[serial] = deepcopy(periodic_proposed)
         self._periodic_enable_intent[serial] = dict(enable)
         self._periodic_enable_sent[serial] = dict(enable)
         self._reserve_veto.discard(serial)
@@ -2827,6 +2893,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                     f"read: {err}; nothing was changed"
                 ) from err
 
+        # Keep the draft's baseline separate from the freshly read view.
+        # Discard must immediately expose these values even on a conflict.
+        cached = self._legacy_schedules.setdefault(serial, {})
+        if any(cached.get(side) != current for side, current in legacy_current.items()):
+            self._unpublished_schedules.add(serial)
+        cached.update(deepcopy(legacy_current))
+        self._legacy_refresh_required.discard(serial)
         if expected_legacy is not None:
             for side, current in legacy_current.items():
                 if legacy_changes[side] and current != expected_legacy.get(side):
@@ -2836,8 +2909,6 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                         "values, and try again"
                     )
 
-        self._legacy_schedules.setdefault(serial, {}).update(deepcopy(legacy_current))
-        self._legacy_refresh_required.discard(serial)
         legacy_proposed = {
             side: self._normalise_legacy_side(
                 side, {**legacy_current[side], **legacy_changes[side]},
@@ -2868,6 +2939,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
                 else:
                     await self._async_write_legacy_discharge(serial, legacy_proposed[side], profile)
                 satisfied.add(side)
+                self._unpublished_schedules.add(serial)
                 self._legacy_schedules.setdefault(serial, {})[side] = deepcopy(
                     legacy_proposed[side]
                 )
@@ -3014,6 +3086,56 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             self._last_power_update[serial] = dt_util.now(UTC)
             self._power_sample_time[serial] = sample_time
 
+    def _validated_summary(self, serial: str, summary: dict, day: str, status: dict) -> dict:
+        """Check the unit and day before accepting either income or a currency fallback."""
+        currency = self._income_currency.get(serial)
+        candidates = currency_candidates(summary.get("moneyType"))
+        if len(candidates) == 1:
+            status["Reported Income Currency"] = candidates[0]
+        if currency and candidates == [currency]:
+            self._currency_conflicts.discard(serial)
+        elif currency and candidates and currency not in candidates:
+            self._currency_conflicts.add(serial)
+
+        if serial in self._currency_conflicts:
+            # Missing currency or an ambiguous symbol cannot resolve a known
+            # conflict. Keep generation and other non-monetary readings usable.
+            status[SUMMARY_READ_ISSUE] = "currency_mismatch"
+            summary = {**summary, "totalIncome": None, "todayIncome": None}
+        elif (income := self.data_processor.measurement(summary, "todayIncome")) is not None:
+            # A repeated nonzero amount may belong to yesterday. Save it before
+            # withholding it so a restart cannot count it again.
+            prior = self._last_income_sample.get(serial)
+            carried = prior is not None and prior[0] != day and prior[1] == income != 0
+            if carried and self.entry is not None:
+                async_save_income(self.hass, self.entry, {serial: prior})
+            if carried or day != query_date(self.entry, serial) or not async_accept_energy_day(
+                self.hass, self.entry, serial, day, day, cycles_key=INCOME_CYCLES,
+            ):
+                summary = {**summary, "todayIncome": None}
+                status[SUMMARY_READ_ISSUE] = "awaiting_summary"
+            else:
+                self._last_income_sample[serial] = day, income
+
+        # On a fresh load prefer the last confirmed unit to HA's default,
+        # but let a new explicit code or incompatible symbol select its own unit.
+        saved = self.entry.data.get(INCOME_CURRENCIES, {}) if self.entry else {}
+        previous = saved.get(serial)
+        fallback = previous if not candidates or previous in candidates else None
+        values = self.parser.parse_summary_data(summary, fallback_currency=currency or fallback or self.hass.config.currency)
+        if currency:
+            # Keep the sensor and any delayed discovery on the original unit.
+            values[AlphaESSNames.CurrencyCode] = values["Currency"] = currency
+        elif code := values[AlphaESSNames.CurrencyCode]:
+            self._income_currency[serial] = code
+        # Never persist an inferred fallback, ambiguous symbol or conflict.
+        reported = status.get("Reported Income Currency")
+        if self.entry and reported and reported != previous and serial not in self._currency_conflicts:
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**self.entry.data, INCOME_CURRENCIES: {**saved, serial: reported}},
+            )
+        return values
+
     async def _fetch_totals(self, serial: str, unit: dict, *, fast: bool = False) -> None:
         """Choose the installation's day at the time of the energy request."""
         day = query_date(self.entry, serial)
@@ -3047,25 +3169,13 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             summary = await self._read_channel(self.api.getSumDataForCustomer, serial, on_error=_READ_FAILED)
             status[SUMMARY_DAY] = summary_day
             status[SUMMARY_READ_ISSUE] = "summary_request_failed" if summary is _READ_FAILED else None
+            status["Reported Income Currency"] = None
             unit["SumData"] = (
-                self.parser.parse_summary_data(summary, fallback_currency=self.hass.config.currency)
+                self._validated_summary(serial, summary, summary_day, status)
                 if isinstance(summary, dict) and summary else None
             )
             if self.data_processor.has_measurement(unit["SumData"]):
                 self._last_summary_update[serial] = dt_util.now(UTC)
-                if (income := unit["SumData"].get(AlphaESSNames.TodayIncome)) is not None:
-                    # The summary carries no source date. Don't count yesterday's
-                    # unchanged nonzero amount again while waiting for rollover.
-                    # Once accepted, even negative corrections stay in this cycle.
-                    prior = self._last_income_sample.get(serial)
-                    carried = prior and prior[0] != summary_day and prior[1] == income != 0
-                    if carried or summary_day != query_date(self.entry, serial) or not async_accept_energy_day(
-                        self.hass, self.entry, serial, summary_day, summary_day, cycles_key=INCOME_CYCLES,
-                    ):
-                        unit["SumData"][AlphaESSNames.TodayIncome] = None
-                        status[SUMMARY_READ_ISSUE] = "awaiting_summary"
-                    else:
-                        self._last_income_sample[serial] = summary_day, income
 
     async def _async_startup_read(
         self, unit: dict, *, publish_power: bool, resume: bool = False,
@@ -3294,11 +3404,16 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             if self.has_ev_chargers(target) and self.inverter_cloud_available(target):
                 current = await self._read_channel(self.api.getEvChargerCurrentsBySn, target)
                 self.data[target][AlphaESSNames.evcurrentsetting] = self.parser.ev_current(current)
+        pending, self._ev_status_reads = self._ev_status_reads, {}
         serials = list(self.data)
         if not serials:
             return self._finalize_data()
         serial = serials[self._fast_poll_index % len(serials)]
         self._fast_poll_index += 1
+        # The rotating inverter already gets a status read for every charger.
+        for target, chargers in pending.items():
+            if target != serial and target in self.data and self.inverter_cloud_available(target):
+                await self._fetch_fast_ev(target, chargers)
         if self._backed_off(serial):
             return self._finalize_data()
 
@@ -3369,7 +3484,7 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
     def _schedule_control_status(self, serial: str) -> str:
         """Describe editing availability, without predicting a future Apply."""
         if serial in self._schedule_draft_conflicts:
-            return "draft_source_changed"
+            return self._schedule_draft_conflicts[serial]
         if serial in self._periodic_write_denied:
             return "write_permission_denied"
         if self.can_stage_schedule(serial):
@@ -3473,7 +3588,8 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             "draft": None if draft is None else {
                 "dirty": {side: sorted(fields) for side, fields in dirty.items()},
                 "revision": self._schedule_draft_revisions.get(serial, 0),
-                "source_changed": serial in self._schedule_draft_conflicts,
+                "source_changed": self._schedule_draft_conflicts.get(serial) == "draft_source_changed",
+                "periods_changed": self._schedule_draft_conflicts.get(serial) == "draft_periods_changed",
                 "apply_in_progress": serial in self._schedule_apply_in_progress,
                 "staged": draft,
             },
@@ -3524,6 +3640,15 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
         """
         # Only now does the published data reflect every inverter's new EV list.
         self._pending_ev_targets.clear()
+        for serial in self._legacy_review_required.intersection(self.data):
+            if len(self._legacy_schedules.get(serial, {})) == 2:
+                self._legacy_review_required.discard(serial)
+                self._unpublished_schedules.add(serial)
+        # A command may also have refreshed a snapshot after this poll built
+        # that inverter's data. Publish the latest view before allowing edits.
+        for serial in self._unpublished_schedules.intersection(self.data):
+            self._overlay_schedule_view(serial, self.data[serial])
+        self._unpublished_schedules.clear()
         self._update_diagnostics()
         published = {serial: dict(values) for serial, values in self.data.items()}
         self._diagnostics_data_snapshot = deepcopy(published)
@@ -3558,19 +3683,26 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             }
         return deepcopy(self._diagnostics_schedule_snapshot)
 
-    def has_ev_chargers(self, serial: str) -> bool:
-        """Household data still applies when only secondary chargers remain."""
+    def _ev_targets(self, serial: str) -> set[str]:
+        """Prefer the latest charger inventory while a full poll is in progress."""
         if serial in self._pending_ev_targets:
-            return bool(self._pending_ev_targets[serial])
-        return bool(self.data.get(serial, {}).get(AlphaESSNames.evchargersn) or self.extra_chargers.get(serial))
+            return self._pending_ev_targets[serial]
+        targets = set(self.extra_chargers.get(serial, {}))
+        if primary := self.data.get(serial, {}).get(AlphaESSNames.evchargersn):
+            targets.add(primary)
+        return targets
+
+    def has_ev_chargers(self, serial: str) -> bool:
+        """Household controls require at least one unambiguous charger."""
+        return any(self.has_ev_charger(serial, sn) for sn in self._ev_targets(serial))
 
     def has_ev_charger(self, serial: str, ev_serial: str) -> bool:
-        """Check queued commands against the latest list, even during a status poll."""
-        if serial in self._pending_ev_targets:
-            return ev_serial in self._pending_ev_targets[serial]
-        return bool(ev_serial) and (
-            self.data.get(serial, {}).get(AlphaESSNames.evchargersn) == ev_serial
-            or ev_serial in self.extra_chargers.get(serial, {})
+        """Require one owner across both published and in-flight charger lists."""
+        if ev_serial not in self._ev_targets(serial):
+            return False
+        key = ev_serial.upper()
+        return key not in self._ev_reserved_serials and not any(
+            key in claims for other, claims in self._ev_claims.items() if other != serial
         )
 
     async def _read_ev_status(self, serial: str, ev_serial: str) -> Any:
@@ -3581,20 +3713,57 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             _LOGGER.debug("Invalid AlphaESS EV status response", exc_info=True)
             return None
 
+    def _ev_configs(self, serial: str, payload: Any) -> dict[str, dict]:
+        """Accept only unambiguous charger identities, preserving the API spelling."""
+        known = self.charger_spellings.setdefault(serial, {})
+        candidates: dict[str, dict] = {}
+        ambiguous: set[str] = set()
+        claims: set[str] = set()
+        complete = True
+        rows = payload if isinstance(payload, list) else [payload]
+        for row in rows:
+            sn = row.get("evchargerSn") if isinstance(row, dict) else None
+            if not isinstance(sn, str) or not sn or any(c.isspace() for c in sn):
+                complete = False
+                # A padded identifier can establish a conflict, but must
+                # never become a command target, even on the first poll.
+                if isinstance(sn, str) and sn.strip():
+                    claims.add(sn.strip().upper())
+                continue
+            key = sn.upper()
+            if key in self._ev_reserved_serials:
+                complete = False
+                continue
+            claims.add(key)
+            if key in candidates and candidates[key]["evchargerSn"] != sn:
+                ambiguous.add(key)
+            candidates[key] = row
+
+        # A partial response can add claims but cannot establish removals.
+        # A complete inventory, including an empty list, replaces prior claims.
+        if not complete:
+            claims.update(self._ev_claims.get(serial, ()))
+        self._ev_claims[serial] = claims
+        chargers = {}
+        for key, row in candidates.items():
+            sn = row["evchargerSn"]
+            # Conflicting rows must not pick a winner by response order or
+            # permanently pin an unconfirmed spelling on the first poll.
+            if key not in ambiguous and known.setdefault(key, sn) == sn:
+                chargers[sn] = row
+        return chargers
+
     async def _fetch_ev_data(self, serial: str, unit: dict) -> None:
         """Read each charger by identity. The current limit is per household."""
-        # A full poll reads this setting as part of charger discovery.
+        # A full poll reads limits and statuses as part of charger discovery.
         self._ev_current_reads.discard(serial)
+        self._ev_status_reads.pop(serial, None)
         for field in ("EVData", "EVStatus", "EVCurrent", "EVCount"):
             unit.pop(field, None)
         others: dict[str, dict] = {}
         try:
             payload = await self._read_channel(self.api.getEvChargerConfigList, serial)
-            rows = payload if isinstance(payload, list) else [payload]
-            chargers = {
-                row["evchargerSn"]: row for row in rows
-                if isinstance(row, dict) and isinstance(row.get("evchargerSn"), str) and row["evchargerSn"].strip()
-            }
+            chargers = self._ev_configs(serial, payload)
             self._pending_ev_targets[serial] = set(chargers)
             if not chargers:
                 return
@@ -3623,14 +3792,16 @@ class AlphaESSDataUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, An
             else:
                 self.extra_chargers.pop(serial, None)
 
-    async def _fetch_fast_ev(self, serial: str) -> None:
+    async def _fetch_fast_ev(self, serial: str, targets: set[str] | None = None) -> None:
         """Update status using the serial requested, regardless of list order."""
         for data in (self.data[serial], *self.extra_chargers.get(serial, {}).values()):
-            if ev_serial := data.get(AlphaESSNames.evchargersn):
-                payload = await self._read_ev_status(serial, ev_serial)
-                status = self.parser.parse_ev_status(payload, ev_serial)
-                data[AlphaESSNames.evchargerstatus] = status
-                data[AlphaESSNames.evchargerstatusraw] = status
+            ev_serial = data.get(AlphaESSNames.evchargersn)
+            if not ev_serial or (targets is not None and ev_serial not in targets):
+                continue
+            payload = await self._read_ev_status(serial, ev_serial)
+            status = self.parser.parse_ev_status(payload, ev_serial)
+            data[AlphaESSNames.evchargerstatus] = status
+            data[AlphaESSNames.evchargerstatusraw] = status
 
     async def _fetch_inverter_data(self, serial: str, unit: dict) -> dict[str, Any]:
         """Collect totals, settings and accessories before the live power sweep."""

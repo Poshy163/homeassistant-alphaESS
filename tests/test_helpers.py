@@ -45,6 +45,11 @@ class TestNormalizeCurrencyUnit:
     def test_unknown_symbol_falls_back(self):
         assert normalize_currency_unit("☃", "AUD") == "AUD"
 
+    def test_only_active_currency_codes_are_accepted(self):
+        for invalid in ("NaN", "BAD", "XTS", "XXX", "ZZZ", "UſD", 123):
+            assert normalize_currency_unit(invalid, None) is None
+            assert normalize_currency_unit(invalid, "EUR") == "EUR"
+
     def test_an_ambiguous_symbol_prefers_the_configured_currency(self):
         """AlphaESS sells into plenty of dollar and yen markets, and the symbol
         alone cannot tell them apart. What Home Assistant is set to can."""

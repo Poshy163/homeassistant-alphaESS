@@ -8,7 +8,9 @@ from homeassistant.helpers import entity_registry as er
 from custom_components.alphaess import binary_sensor, button, discovery, number, sensor
 from custom_components.alphaess.const import DOMAIN
 from custom_components.alphaess.device import build_inverter_device_info
+from custom_components.alphaess.diagnostics import async_get_config_entry_diagnostics
 from custom_components.alphaess.discovery import async_watch_topology, restore_charger_order
+from custom_components.alphaess.energy import INCOME_CYCLES, LAST_SUMMARY_UPDATE, SUMMARY_READ_ISSUE
 from custom_components.alphaess.enums import AlphaESSNames as N
 
 from .conftest import FakeAddEntities
@@ -81,7 +83,11 @@ async def test_income_waits_for_each_inverter_summary(native_registry, make_coor
     await hass.async_block_till_done()
 
 
-@pytest.mark.parametrize("failure", [TimeoutError(), None, {}])
+@pytest.mark.parametrize("failure", [
+    TimeoutError(), None, {}, {"totalIncome": None, "todayIncome": None},
+    {"status": 200, "moneyType": "?", "todayIncome": "invalid"},
+    {"moneyType": "NaN", "todayIncome": None},
+])
 async def test_failed_summary_retries_before_registering_income(native_registry, make_coordinator, mock_api, failure):
     """An inconclusive initial response must not fix a foreign site's unit to AUD."""
     hass, entries = native_registry
@@ -107,7 +113,90 @@ async def test_failed_summary_retries_before_registering_income(native_registry,
     income, = [entity for entity in added.entities if entity._key == N.Income]
     assert income.available and income.native_value == 123
     assert income.native_unit_of_measurement == "EUR"
-    assert sum(entity._key == N.TodayIncome for entity in added.entities) == 1
+    today, = [entity for entity in added.entities if entity._key == N.TodayIncome]
+    assert today.native_unit_of_measurement == "EUR"
+    await hass.async_block_till_done()
+
+
+async def test_carried_income_alone_does_not_select_the_fallback_currency(
+    native_registry, make_coordinator, mock_api,
+):
+    """A saved nonzero carryover must be rejected before unit discovery."""
+    hass, entries = native_registry
+    entry = _entry("account", [_inverter()])
+    entries[entry.entry_id] = entry
+    object.__setattr__(entry, "data", {INCOME_CYCLES: {SERIAL: {"day": "2020-01-01", "reset": 1, "amount": 5}}})
+    co = entry.runtime_data = make_coordinator(entry=entry)
+    co.hass.config.currency = hass.config.currency = "AUD"
+    mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
+    mock_api.getLastPowerData.return_value = {"soc": 50}
+    mock_api.getSumDataForCustomer.side_effect = [
+        {"todayIncome": 5}, {"moneyType": "EUR", "todayIncome": 0, "totalIncome": 15},
+    ]
+    await co.async_refresh()
+    async_watch_topology(hass, entry)
+    added = FakeAddEntities()
+    await sensor.async_setup_entry(hass, entry, added)
+    assert co.data[SERIAL][SUMMARY_READ_ISSUE] == "awaiting_summary"
+    assert not any(entity._key in {N.Income, N.TodayIncome} for entity in added.entities)
+    await co.async_refresh()
+    incomes = [e for e in added.entities if e._key in {N.Income, N.TodayIncome}]
+    assert {e.native_value for e in incomes} == {0, 15}
+    assert all(e.native_unit_of_measurement == "EUR" for e in incomes)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(("first", "unit", "recovery"), [
+    ({"moneyType": "EUR"}, "EUR", "€"),
+    ({"todayIncome": 0}, "AUD", "AUD"),
+])
+async def test_registered_income_currency_survives_missing_and_conflicting_units(
+    native_registry, make_coordinator, mock_api, first, unit, recovery,
+):
+    """Never publish another currency as the unit HA registered at discovery."""
+    hass, entries = native_registry
+    entry = _entry("account", [_inverter()])
+    entries[entry.entry_id] = entry
+    co = entry.runtime_data = make_coordinator(entry=entry)
+    co.hass.config.currency = hass.config.currency = "AUD"
+    mock_api.getESSList.return_value = [{"sysSn": SERIAL, "minv": "SMILE5-INV"}]
+    mock_api.getLastPowerData.return_value = {"soc": 50}
+
+    async def poll(summary):
+        mock_api.getSumDataForCustomer.return_value = summary
+        await co.async_refresh()
+        return co.data[SERIAL]
+
+    await poll(first)
+    async_watch_topology(hass, entry)
+    added = FakeAddEntities()
+    await sensor.async_setup_entry(hass, entry, added)
+    total, = [e for e in added.entities if e._key == N.Income]
+    today, = [e for e in added.entities if e._key == N.TodayIncome]
+    data = await poll({"todayIncome": 1, "totalIncome": 10})
+    assert total.native_unit_of_measurement == today.native_unit_of_measurement == data[N.CurrencyCode] == unit
+    assert total.native_value == 10 and today.native_value == 1
+    last = data[LAST_SUMMARY_UPDATE]
+    for code in ("USD", None, "NaN", "$"):
+        data = await poll({"moneyType": code, "todayIncome": 2, "totalIncome": 11})
+        assert data[SUMMARY_READ_ISSUE] == "currency_mismatch"
+        assert data[N.CurrencyCode] == data["Currency"] == unit
+        assert data["Reported Income Currency"] == ("USD" if code == "USD" else None)
+        assert data[LAST_SUMMARY_UPDATE] == last
+        assert not today.available and not total.available
+        if code == "USD":
+            late = FakeAddEntities()
+            await sensor.async_setup_entry(hass, entry, late)
+            deferred = [e for e in late.entities if e._key in {N.Income, N.TodayIncome}]
+            assert len(deferred) == 2 and all(e.native_unit_of_measurement == unit for e in deferred)
+    data = await poll({"eload": 3, "todayIncome": 2})
+    assert data[N.TotalLoad] == 3 and not today.available
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag["daily_energy"]["inverter_1"]["today_income_unavailable_reason"] == "currency_mismatch"
+    data = await poll({"moneyType": recovery, "todayIncome": -1, "totalIncome": 9})
+    assert data[SUMMARY_READ_ISSUE] is None
+    assert today.available and today.native_value == -1 and total.available and total.native_value == 9
+    assert len([e for e in added.entities if e._key in {N.Income, N.TodayIncome}]) == 2
     await hass.async_block_till_done()
 
 

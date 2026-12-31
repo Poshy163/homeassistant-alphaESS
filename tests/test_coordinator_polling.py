@@ -166,6 +166,96 @@ class TestEvControl:
         mock_api.remoteControlEvCharger.assert_awaited_once_with(
             sysSn=SERIAL, evchargerSn="EV123", controlMode=1
         )
+        coordinator.async_request_refresh.assert_awaited_once()
+
+    @pytest.mark.parametrize("alt", [False, True])
+    async def test_stop_reads_reported_status_once_on_the_due_inverter(
+        self, make_coordinator, mock_api, alt
+    ):
+        _configure_success_api(mock_api, with_ev=True)
+        mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
+        mock_api.getEvChargerStatusBySn.return_value = {"evchargerStatus": 3}
+        coordinator = make_coordinator(alt=alt, scan_seconds=3600)
+        await coordinator.async_refresh()
+        mock_api.getEvChargerStatusBySn.reset_mock()
+        mock_api.getEvChargerStatusBySn.return_value = {"evchargerStatus": 5}
+        coordinator.async_request_refresh.side_effect = coordinator.async_refresh
+
+        await coordinator.control_ev(SERIAL, "EV123", 0)
+
+        mock_api.remoteControlEvCharger.assert_awaited_once_with(
+            sysSn=SERIAL, evchargerSn="EV123", controlMode=0
+        )
+        mock_api.getEvChargerStatusBySn.assert_awaited_once_with(SERIAL, "EV123")
+        assert coordinator.get_ev_charger_status_raw(SERIAL) == 5
+
+    @pytest.fixture
+    async def split_chargers(self, make_coordinator, mock_api):
+        """Two chargers on the inverter that is last in the power rotation."""
+        _configure_success_api(mock_api, with_ev=True)
+        mock_api.getESSList.return_value.append({"sysSn": SERIAL2, "minv": "SMILE5-INV"})
+        mock_api.getEvChargerConfigList.side_effect = lambda sn: (
+            [{"evchargerSn": "EV-A"}, {"evchargerSn": "EV-B"}] if sn == SERIAL2 else []
+        )
+        mock_api.getTimeChargeBySn.return_value = _periodic_schedule()
+        coordinator = make_coordinator(alt=True, scan_seconds=3600)
+        await coordinator.async_refresh()
+        mock_api.getEvChargerStatusBySn.reset_mock()
+        mock_api.getLastPowerData.reset_mock()
+        return coordinator
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            ({"evchargerSn": "EV-B", "evchargerStatus": 3}, 3),
+            ({"evchargerSn": "EV-A", "evchargerStatus": 3}, None),
+            (TimeoutError(), None),
+        ],
+    )
+    async def test_split_start_reads_only_the_target_on_another_inverter(
+        self, split_chargers, mock_api, reply, expected
+    ):
+        coordinator = split_chargers
+        mock_api.getEvChargerStatusBySn.side_effect = [reply]
+        coordinator.async_request_refresh.side_effect = coordinator.async_refresh
+
+        await coordinator.control_ev(SERIAL2, "EV-B", 1)
+
+        mock_api.remoteControlEvCharger.assert_awaited_once_with(
+            sysSn=SERIAL2, evchargerSn="EV-B", controlMode=1
+        )
+        mock_api.getEvChargerStatusBySn.assert_awaited_once_with(SERIAL2, "EV-B")
+        mock_api.getLastPowerData.assert_awaited_once_with(SERIAL)
+        assert coordinator.get_ev_charger_status_raw(SERIAL2) == 2
+        target = coordinator.extra_chargers[SERIAL2]["EV-B"]
+        assert target[AlphaESSNames.evchargerstatusraw] == expected
+        assert target[AlphaESSNames.evchargerstatus] == expected
+
+    @pytest.mark.parametrize("full", [False, True])
+    async def test_coalesced_ev_commands_share_one_readback(
+        self, split_chargers, mock_api, full
+    ):
+        coordinator = split_chargers
+        await coordinator.control_ev(SERIAL2, "EV-A", 1)
+        assert coordinator.get_ev_charger_status_raw(SERIAL2) == 2
+        await coordinator.control_ev(SERIAL2, "EV-A", 0)
+        await coordinator.control_ev(SERIAL2, "EV-B", 1)
+        if full:
+            coordinator._last_full_poll = None
+        await coordinator.async_refresh()
+        assert mock_api.getEvChargerStatusBySn.await_args_list == [
+            call(SERIAL2, "EV-A"), call(SERIAL2, "EV-B"),
+        ]
+        assert mock_api.remoteControlEvCharger.await_count == 3
+        assert not coordinator._ev_status_reads
+
+    async def test_split_readback_does_not_follow_a_replacement(self, split_chargers, mock_api):
+        coordinator = split_chargers
+        await coordinator.control_ev(SERIAL2, "EV-A", 1)
+        coordinator.data[SERIAL2][AlphaESSNames.evchargersn] = "EV-C"
+        await coordinator.async_refresh()
+        mock_api.getEvChargerStatusBySn.assert_not_awaited()
+        assert not coordinator._ev_status_reads
 
     async def test_set_ev_charger_current(self, make_coordinator, mock_api):
         coordinator = make_coordinator()
@@ -232,6 +322,8 @@ class TestEvControl:
 
         with pytest.raises(AlphaESSApiError):
             await coordinator.control_ev(SERIAL, "EV123", 1)
+
+        coordinator.async_request_refresh.assert_not_awaited()
 
 
 class TestChargeDischargeCommands:

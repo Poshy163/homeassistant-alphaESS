@@ -34,6 +34,7 @@ def restore_charger_order(hass: HomeAssistant, entry: AlphaESSConfigEntry, coord
     """Pin the historical, inverter-scoped IDs to their actual charger."""
     registry = er.async_get(hass)
     devices = dr.async_get(hass)
+    children = dr.async_child_entries_for_config_entry(devices, entry.entry_id)
     for sub in entry.subentries.values():
         if sub.subentry_type != SUBENTRY_TYPE_INVERTER or not (serial := sub.data.get(CONF_SERIAL_NUMBER)):
             continue
@@ -54,7 +55,20 @@ def restore_charger_order(hass: HomeAssistant, entry: AlphaESSConfigEntry, coord
         if registered:
             # An unresolved historical ID must never follow the first API row.
             # Serial-specific controls can still be discovered independently.
-            coordinator.primary_chargers[serial] = candidates.pop() if len(candidates) == 1 else None
+            coordinator.primary_chargers[serial] = next(iter(candidates)) if len(candidates) == 1 else None
+
+        # Secondary entity IDs include the original serial. Match older
+        # padded identifiers without redirecting their controls to a new ID.
+        candidates.update(
+            sn for child in children if child.config_subentry_id == sub.subentry_id
+            for domain, sn in child.identifiers if domain == DOMAIN
+        )
+        if candidates:
+            known = coordinator.charger_spellings.setdefault(serial, {})
+            for sn in candidates:
+                key = sn.strip().upper()
+                if known.setdefault(key, sn) != sn:
+                    known[key] = None
 
 
 def topology(coordinator: AlphaESSDataUpdateCoordinator) -> tuple:
@@ -120,7 +134,7 @@ def charger_devices(coordinator, serial):
 
 def household_on_inverter(coordinator, serial: str) -> bool:
     """Keep household entities when only serial-specific chargers can be nested."""
-    return not coordinator.data[serial].get(N.evchargersn) and any(
+    return serial not in coordinator.charger_device_info and any(
         (serial, sn) in coordinator.charger_device_info for sn in coordinator.extra_chargers.get(serial, {})
     )
 

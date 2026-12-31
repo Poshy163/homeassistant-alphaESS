@@ -15,7 +15,7 @@ from homeassistant.loader import async_get_integration
 
 from alphaess.alphaess import AlphaESSApiError
 
-from .const import DOMAIN
+from .const import DOMAIN, MAX_SCHEDULE_POWER_WATTS
 from .coordinator import AlphaESSDataUpdateCoordinator
 from .snapshot import build_raw_snapshot
 
@@ -37,6 +37,19 @@ def _api_time(value: Any) -> str:
     return normalised
 
 
+def _whole_number(value: Any) -> int:
+    """Accept integer strings and whole floats without truncating fractions."""
+    if isinstance(value, str):
+        return vol.Coerce(int)(value)
+    if type(value) is int or (isinstance(value, float) and value.is_integer()):
+        return int(value)
+    raise vol.Invalid("Expected a whole number")
+
+
+_SOC_CUTOFF = vol.All(_whole_number, vol.Range(min=10, max=100))
+_PERIOD_POWER = vol.All(_whole_number, vol.Range(min=1, max=MAX_SCHEDULE_POWER_WATTS))
+
+
 SERVICE_BATTERY_CHARGE_SCHEMA = vol.Schema(
     {
         vol.Required('serial'): cv.string,
@@ -45,9 +58,9 @@ SERVICE_BATTERY_CHARGE_SCHEMA = vol.Schema(
         vol.Required('cp1end'): _api_time,
         vol.Required('cp2start'): _api_time,
         vol.Required('cp2end'): _api_time,
-        vol.Required('chargestopsoc'): vol.All(cv.positive_int, vol.Range(min=10, max=100)),
-        vol.Optional('cp1power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Optional('cp2power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required('chargestopsoc'): _SOC_CUTOFF,
+        vol.Optional('cp1power'): _PERIOD_POWER,
+        vol.Optional('cp2power'): _PERIOD_POWER,
     }
 )
 
@@ -59,9 +72,9 @@ SERVICE_BATTERY_DISCHARGE_SCHEMA = vol.Schema(
         vol.Required('dp1end'): _api_time,
         vol.Required('dp2start'): _api_time,
         vol.Required('dp2end'): _api_time,
-        vol.Required('dischargecutoffsoc'): vol.All(cv.positive_int, vol.Range(min=10, max=100)),
-        vol.Optional('dp1power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Optional('dp2power'): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required('dischargecutoffsoc'): _SOC_CUTOFF,
+        vol.Optional('dp1power'): _PERIOD_POWER,
+        vol.Optional('dp2power'): _PERIOD_POWER,
     }
 )
 

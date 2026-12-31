@@ -10,10 +10,12 @@ from homeassistant.helpers.redact import async_redact_data
 
 from .client import SECRET_FIELDS
 from .coordinator import PERIODIC_WRITE_GUARDS, AlphaESSDataUpdateCoordinator
-from .energy import ENERGY_CYCLES, INCOME_CYCLES, daily_energy_issues
+from .energy import ENERGY_CYCLES, INCOME_CURRENCIES, INCOME_CYCLES, daily_energy_issues
 from .enums import AlphaESSNames
 
-TO_REDACT_CONFIG = SECRET_FIELDS | {"_migrated_ip", "ip_address", ENERGY_CYCLES, INCOME_CYCLES, PERIODIC_WRITE_GUARDS}
+TO_REDACT_CONFIG = SECRET_FIELDS | {
+    "_migrated_ip", "ip_address", ENERGY_CYCLES, INCOME_CYCLES, INCOME_CURRENCIES, PERIODIC_WRITE_GUARDS,
+}
 
 # AlphaESSNames is a str-mixin enum, so members hash/compare as their values
 # and can be used directly alongside plain string keys.

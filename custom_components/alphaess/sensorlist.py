@@ -10,6 +10,7 @@ from homeassistant.components.sensor import (
 from homeassistant.components.sensor import SensorEntityDescription as AlphaESSSensorDescription
 from homeassistant.const import CURRENCY_DOLLAR, EntityCategory, UnitOfEnergy, UnitOfMass, UnitOfPower, UnitOfRatio
 
+from .const import MAX_SCHEDULE_POWER_WATTS
 from .entity import (
     AlphaESSBinarySensorDescription,
     AlphaESSSwitchDescription,
@@ -619,7 +620,7 @@ DISCHARGE_AND_CHARGE_NUMBERS: list[AlphaESSNumberDescription] = [
         icon="mdi:battery-charging-high",
         native_unit_of_measurement=UnitOfPower.WATT,
         native_min_value=1,
-        native_max_value=100000,
+        native_max_value=MAX_SCHEDULE_POWER_WATTS,
         # A step of 100 from a minimum of 1 only accepts 1, 101, 201 ... which
         # is why a user asking for 14000 W ended up sending 14001 (#267). The
         # API takes whole watts, and a 1 W period is a documented way to force
@@ -633,7 +634,7 @@ DISCHARGE_AND_CHARGE_NUMBERS: list[AlphaESSNumberDescription] = [
         icon="mdi:battery-charging-high",
         native_unit_of_measurement=UnitOfPower.WATT,
         native_min_value=1,
-        native_max_value=100000,
+        native_max_value=MAX_SCHEDULE_POWER_WATTS,
         native_step=1,
     ),
     AlphaESSNumberDescription(
@@ -643,7 +644,7 @@ DISCHARGE_AND_CHARGE_NUMBERS: list[AlphaESSNumberDescription] = [
         icon="mdi:battery-arrow-down-outline",
         native_unit_of_measurement=UnitOfPower.WATT,
         native_min_value=1,
-        native_max_value=100000,
+        native_max_value=MAX_SCHEDULE_POWER_WATTS,
         native_step=1,
     ),
     AlphaESSNumberDescription(
@@ -653,7 +654,7 @@ DISCHARGE_AND_CHARGE_NUMBERS: list[AlphaESSNumberDescription] = [
         icon="mdi:battery-arrow-down-outline",
         native_unit_of_measurement=UnitOfPower.WATT,
         native_min_value=1,
-        native_max_value=100000,
+        native_max_value=MAX_SCHEDULE_POWER_WATTS,
         native_step=1,
     ),
 ]

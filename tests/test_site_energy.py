@@ -4,12 +4,15 @@ from types import SimpleNamespace
 
 import pytest
 from homeassistant.components.sensor import SensorStateClass
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.exceptions import ConfigEntryError
 
 from custom_components.alphaess.energy import (
     ENERGY_CYCLES,
+    INCOME_CURRENCIES,
     INCOME_CYCLES,
     INCOME_RESET_AFTER,
+    LAST_SUMMARY_UPDATE,
     RESET_AFTER,
     SUMMARY_READ_ISSUE,
     async_load_time_zones,
@@ -110,7 +113,144 @@ async def test_income_rollover_rejects_carried_amount_and_keeps_cycle_across_rel
     freezer.move_to("2026-12-31T23:05:00Z")
     await poll(1)
     assert sensor.available and sensor.last_reset == midnight
+    assert mock_hass.config_entries.async_update_entry.call_count == 3
+
+
+@pytest.mark.parametrize("restart", ["reload", "stop", "pending"])
+async def test_income_rollover_survives_restart(
+    make_coordinator, mock_hass, mock_api, freezer, restart,
+):
+    """The old day's final amount must not be counted again on a fresh coordinator."""
+    freezer.move_to("2026-12-31T13:28:00Z")
+    entry = site("Australia/Adelaide")
+    await async_load_time_zones(entry)
+    mock_hass.config_entries.async_update_entry.side_effect = lambda entry, data: setattr(entry, "data", data)
+    _configure_success_api(mock_api)
+    mock_api.getOneDateEnergyBySn.return_value = None
+    co = make_coordinator(entry=entry)
+
+    async def poll(value):
+        mock_api.getSumDataForCustomer.return_value = {"todayIncome": value}
+        await co.async_refresh()
+        return co.data[SERIAL]
+
+    await poll(1)
+    freezer.tick(60)
+    last = (await poll(5))[LAST_SUMMARY_UPDATE]
+    assert last is not None
+    mock_hass.config_entries.async_update_entry.assert_called_once()
+    stop_event, save = mock_hass.bus.async_listen_once.call_args.args
+    assert stop_event == EVENT_HOMEASSISTANT_STOP
+    entry.async_on_unload.assert_any_call(save)
+    entry.async_on_unload.assert_any_call(mock_hass.bus.async_listen_once.return_value)
+    if restart == "reload":
+        save()
+    elif restart == "stop":
+        save(object())
+    freezer.tick(60)
+    if restart == "pending":
+        # Even if shutdown doesn't complete, the pending amount is already saved.
+        for _ in range(2):
+            values = await poll(5)
+            assert values[N.TodayIncome] is None
+            assert values[LAST_SUMMARY_UPDATE] == last
+
+    restored = site("Australia/Adelaide")
+    restored.data = dict(entry.data)
+    co = make_coordinator(entry=restored)
+    for value in (None, 5, 5):
+        values = await poll(value)
+        assert values[N.TodayIncome] is None
+        assert values[LAST_SUMMARY_UPDATE] is None
+        assert co.defers_currency(SERIAL)
+        assert restored.data[INCOME_CYCLES][SERIAL]["day"] == "2026-12-31"
     assert mock_hass.config_entries.async_update_entry.call_count == 2
+    assert (await poll(0))[N.TodayIncome] == 0
+    assert co.data[SERIAL][N.CurrencyCode] == mock_hass.config.currency
+    assert restored.data[INCOME_CYCLES][SERIAL]["day"] == "2027-01-01"
+    assert (await poll(5))[N.TodayIncome] == 5  # Same value, once a new day is confirmed.
+    assert (await poll(-2))[N.TodayIncome] == -2
+    assert "amount" not in restored.data[INCOME_CYCLES][SERIAL]
+    assert mock_hass.config_entries.async_update_entry.call_count == 3
+    _, save = mock_hass.bus.async_listen_once.call_args.args
+    save()
+    save()
+    assert restored.data[INCOME_CYCLES][SERIAL]["amount"] == -2
+    assert mock_hass.config_entries.async_update_entry.call_count == 4
+
+
+@pytest.mark.parametrize("before_midnight", [True, False])
+async def test_missing_site_does_not_erase_income_guard(make_coordinator, mock_hass, mock_api, freezer, before_midnight):
+    """A sibling-only inventory cannot turn a carried amount into a second payment."""
+    freezer.move_to("2026-12-31T23:59:00Z")
+    entry = site("UTC")
+    await async_load_time_zones(entry)
+    mock_hass.config_entries.async_update_entry.side_effect = lambda entry, data: setattr(entry, "data", data)
+    _configure_success_api(mock_api)
+    co = make_coordinator(entry=entry)
+
+    async def poll(serials, amount=5):
+        mock_api.getESSList.return_value = [{"sysSn": sn, "minv": "SMILE5-INV"} for sn in serials]
+        mock_api.getSumDataForCustomer.side_effect = lambda sn: {"todayIncome": amount if sn == SERIAL else 0}
+        await co.async_refresh()
+        assert co.last_update_success and co.data[SERIAL2][N.TodayIncome] == 0
+
+    await poll([SERIAL, SERIAL2])
+    assert co.data[SERIAL][N.TodayIncome] == 5
+    if not before_midnight:
+        freezer.tick(60)
+        await poll([SERIAL, SERIAL2])
+        assert co.data[SERIAL][N.TodayIncome] is None
+    await poll([SERIAL2])
+    assert SERIAL not in co.data
+    freezer.tick(60)
+    await poll([SERIAL2, SERIAL])
+    assert co.data[SERIAL][N.TodayIncome] is None
+    assert co.data[SERIAL][SUMMARY_READ_ISSUE] == "awaiting_summary"
+    assert entry.data[INCOME_CYCLES][SERIAL]["day"] == "2026-12-31"
+    await poll([SERIAL2, SERIAL], amount=0)
+    assert co.data[SERIAL][N.TodayIncome] == 0
+    assert entry.data[INCOME_CYCLES][SERIAL]["day"] == "2027-01-01"
+
+
+@pytest.mark.parametrize(("confirmed", "on_reload"), [("EUR", None), ("€", "NaN"), ("CAD", "$")])
+async def test_currency_after_reload_uses_prior_confirmation(make_coordinator, mock_hass, mock_api, confirmed, on_reload):
+    """A lifetime-only site has no daily income cycle in which to store its unit."""
+    mock_hass.config.currency = "AUD"
+    mock_hass.config_entries.async_update_entry.side_effect = lambda entry, data: setattr(entry, "data", data)
+    _configure_success_api(mock_api)
+    entry = site(None)
+    expected = "CAD" if confirmed == "CAD" else "EUR"
+    co = make_coordinator(entry=entry)
+    mock_api.getSumDataForCustomer.return_value = {"moneyType": confirmed, "totalIncome": 25}
+    await co.async_refresh()
+    await co.async_refresh()
+    assert entry.data[INCOME_CURRENCIES] == {SERIAL: expected}
+    assert INCOME_CYCLES not in entry.data
+    mock_hass.config_entries.async_update_entry.assert_called_once()
+
+    restored = site(None)
+    restored.data = dict(entry.data)
+    co = make_coordinator(entry=restored)
+    co.enable_staged_startup()
+    mock_api.getSumDataForCustomer.return_value = {"moneyType": on_reload, "totalIncome": 26, "todayIncome": 1}
+    await co.async_refresh()
+    await co.async_complete_startup()
+    assert co.data[SERIAL][N.CurrencyCode] == expected
+    assert co.data[SERIAL][N.TodayIncome] == 1 and co.data[SERIAL][N.Income] == 26
+    mock_api.getSumDataForCustomer.return_value = {"moneyType": expected, "totalIncome": 27}
+    await co.async_refresh()
+    assert co.data[SERIAL][N.Income] == 27
+
+    mock_api.getSumDataForCustomer.return_value = {"moneyType": "GBP", "totalIncome": 30}
+    await co.async_refresh()
+    assert co.data[SERIAL][SUMMARY_READ_ISSUE] == "currency_mismatch"
+    assert restored.data[INCOME_CURRENCIES][SERIAL] == expected
+    reloaded = make_coordinator(entry=restored)
+    await reloaded.async_refresh()
+    assert reloaded.data[SERIAL][N.CurrencyCode] == "GBP"
+    assert reloaded.data[SERIAL][N.Income] == 30
+    assert restored.data[INCOME_CURRENCIES][SERIAL] == "GBP"
 
 
 async def test_both_rollovers_follow_the_inverter_calendar(make_coordinator, freezer):

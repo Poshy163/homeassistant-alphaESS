@@ -130,7 +130,4 @@ class AlphaEVReadinessBinarySensor(CoordinatorEntity, BinarySensorEntity):
             return False
         if not self.coordinator.inverter_cloud_available(self._serial):
             return False
-        if self._extra:
-            return self._ev_serial in self.coordinator.extra_chargers.get(self._serial, {})
-        serial_data = self.coordinator.data.get(self._serial, {})
-        return serial_data.get("EV Charger S/N") is not None
+        return self.coordinator.has_ev_charger(self._serial, self._ev_serial)

@@ -98,7 +98,7 @@ If the first power reading is missing, the integration checks the other measurem
 
 Schedule checks, charger discovery and local diagnostics run in the background. All stages share the same cloud rate limit.
 
-Income sensors wait for the first successful summary from their own inverter. A valid summary without a currency uses Home Assistant's configured currency.
+Income sensors wait for a recognised currency or a usable measurement from their own inverter. Empty readings and rejected carryovers alone cannot set the currency.
 
 In split polling mode, each inverter requests a new summary on its first turn after local midnight. **Today's Income** and **Today's Generation** become unavailable while the inverter waits its turn. If that summary request fails, Home Assistant waits for the next full poll to retry. The daily energy counters follow their own source date.
 
@@ -171,6 +171,9 @@ The Storion-S5 uses its latest usable **State of Charge** sample.
 Home Assistant uses `getTimeChargeBySn` and `setTimeChargeBySn` for a
 readable periodic schedule. If AlphaESS rejects the periodic read with
 `6017`, Automatic uses the older two-slot charge and discharge settings.
+If a previously readable schedule loses access, Home Assistant reports the
+change immediately and blocks retries until a poll displays the legacy
+settings. Review those settings before submitting another change.
 A refusal on a periodic **write** leaves the schedule read-only. Per-period
 power is available only through the periodic endpoints.
 
@@ -232,10 +235,12 @@ flight. If another entity edit arrives before that transaction finishes, the
 accepted snapshot is reported and the newer edit remains pending for another
 Apply.
 
-If the schedule source changes between the periodic and legacy APIs during
-an edit, Home Assistant blocks further edits and Apply, even if a later
-poll switches back. Select **Discard Schedule Changes**, review the current
-schedule and start a new draft.
+Home Assistant blocks further edits and Apply if the schedule source changes
+between the periodic and legacy APIs, even if a later poll switches back.
+It also blocks a draft when deleting a period would move a pending edit
+to another period. Select **Discard Schedule Changes**, review the current
+schedule and start a new draft. If Apply detects an external change to a
+legacy schedule, Discard shows the fresh values immediately.
 
 The entity UI exposes the first two charge periods and first two discharge
 periods. When a readable periodic schedule already exists, editing those periods
@@ -398,7 +403,14 @@ the store the system runs on — the app-facing periodic resource, or in
 backup mode the legacy two-slot resources — patches only the requested
 fields, and serialises writes per inverter.
 
-When a draft is opened, the integration records the remote schedule on which it
+Periodic writes replace both lists. Home Assistant checks every period's
+start and end times and any weekday selections, including periods you
+didn't edit. If a period is malformed, correct it in the AlphaESS app
+before trying again.
+
+If a refresh finds a changed schedule while Home Assistant still shows the
+previous periods, wait for the new values to appear before starting a draft.
+When a draft is opened, the integration records the schedule on which it
 was based. If the remote schedule changes before Apply, the write is rejected
 as a conflict instead of overwriting the newer schedule. Discard the draft,
 allow fresh values to load if necessary, review them, and stage the change
@@ -650,15 +662,22 @@ not redirect a button to a different charger.
 
 If Home Assistant cannot identify the original charger reliably, the old
 buttons stay unavailable. Use the controls linked to a confirmed serial.
+The integration skips serials containing whitespace and reserves inverter
+serials for the inverters themselves. A charger with conflicting serial
+spellings or multiple reported owners cannot be started or stopped until
+Home Assistant can identify it and its parent unambiguously.
+An incomplete list or a padded serial cannot resolve an ownership conflict.
 The charger count and current setting keep their existing IDs while other
-chargers remain. They may appear under the inverter after a reload without
-the primary charger.
+chargers remain. If only a secondary charger can be linked safely during
+setup, both shared entities appear under the inverter.
 
 **Can Start Charging** and **Can Stop Charging** are advisory. Once the
 inverter is online and the charger is discovered, the buttons send requests
 even when the status is missing or already appears to match. AlphaESS
 decides whether to accept the command. An account may have permission to
-read status without permission to control the charger.
+read status without permission to control the charger. After AlphaESS
+accepts a start or stop request, Home Assistant requests a fresh status
+from that charger. A failed read leaves its status unknown.
 
 **EV Charging** is on while the charger reports charging. **EV Charger
 Fault** is on for a reported fault. **EV Connected** is unavailable while
@@ -697,11 +716,16 @@ Home Assistant 2027.1 also supports fixed charges in Energy settings. Add each c
 - Monetary sensors report an ISO 4217 currency code, which is what Home
   Assistant's monetary device class accepts. AlphaESS answers `moneyType` with
   either a code or the symbol and has changed which, so a symbol is resolved to
-  a code. Where a symbol names more than one currency (`$`, `¥`, `kr`) the
-  currency Home Assistant is configured for wins if it is one of them,
-  otherwise the most common is used. An unrecognised value falls back to the
-  configured currency rather than being guessed at. The `Currency Code`
-  diagnostic sensor reports the resolved code, not the raw value.
+  a code. Home Assistant remembers the confirmed currency for each inverter
+  across reloads. If the first usable summary omits the currency, the
+  integration uses that saved code, then Home Assistant's configured
+  currency if no code has been saved. For ambiguous symbols such as `$`,
+  it prefers a matching saved currency, then a matching configured currency,
+  then the most common currency for the symbol.
+  If AlphaESS reports a conflicting currency, both income readings become
+  unavailable until the expected unit is confirmed. If the change was
+  intentional, reload the integration to discover the new unit. The
+  `Currency Code` diagnostic sensor shows the unit selected for the inverter.
 - Daily energy readings and their source date are available as separate sensors.
   - `Daily PV Generation`
   - `Daily Grid Consumption`
@@ -733,7 +757,10 @@ Recorder history and statistics untouched.
 income in an undated summary, so the integration uses the day it requested
 that summary. If the first reading of a new day repeats the previous day's
 nonzero amount, Home Assistant waits for it to change before counting it.
-This comparison uses the last value seen since the integration loaded.
+Home Assistant saves the last accepted amount on reload, during a clean
+shutdown, and when it detects a repeated amount across midnight.
+The comparison still applies if a configured inverter temporarily disappears
+from the cloud's system list and later returns.
 A reported zero is valid, and corrections within a day can reduce the total.
 
 ### Derived solar readings
@@ -757,8 +784,10 @@ correction during the day does not start another cycle.
 In a diagnostics download, `daily_energy` explains missing derived readings
 for each inverter. For example, `grid_charge_exceeds_battery_charge` means
 the reported grid charge exceeds total battery charge for that day.
-`today_income_reported` distinguishes a numeric **Today's Income**, including
-zero, from a missing or invalid cloud value.
+`today_income_reported` distinguishes an accepted **Today's Income**, including
+zero, from a missing or withheld value. For a `currency_mismatch`, compare
+`Currency Code` with `Reported Income Currency` in the diagnostic data.
+The latter appears when the cloud identifies a single currency.
 
 ## AlphaESS request limits
 
@@ -880,8 +909,11 @@ them, in particular:
   Charging and Scheduled Discharging switches or the *assume* option (see
   [The enable flags are write-only](#the-enable-flags-are-write-only)), and a
   one-sided call cannot create an empty schedule.
-- Power fields exist only on the periodic schedule; in backup mode a call that
-  passes one is refused and nothing is changed.
+- Charge and discharge cutoffs accept whole percentages from 10 to 100.
+  Fractional percentages are rejected before the inverter is contacted.
+- Power fields accept whole watts from 1 to 100,000. The service rejects
+  fractional watts, booleans and values outside that range. Only periodic
+  schedules support power fields. Backup mode rejects calls that supply them.
 - A call AlphaESS rejects fails with its return code instead of passing
   silently.
 

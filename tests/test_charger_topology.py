@@ -512,6 +512,42 @@ async def test_inverter_with_a_charger_alias_defers_before_mutating_any_entity(n
     hass.config_entries.async_remove_subentry.assert_not_called()
 
 
+@pytest.mark.parametrize("source", ["configured", "discovered", "legacy", "alias"])
+async def test_charger_cannot_convert_a_sibling_inverter(native_registry, source):
+    """Reject collisions before moving either the sibling or its existing entities."""
+    hass, entries = native_registry
+    subentries = [_inverter()]
+    if source != "discovered":
+        subentries.append(_inverter(OTHER_SERIAL, "other"))
+    if source == "legacy":
+        subentries.append(_charger(serial=OTHER_SERIAL.lower()))
+    entry = _entry("account", subentries)
+    entries[entry.entry_id] = entry
+    dev_reg, ent_reg = dr.async_get(hass), er.async_get(hass)
+    _register(hass, entry, "inverter", build_inverter_device_info(SERIAL, _data()))
+    info = _device_fields(build_inverter_device_info(OTHER_SERIAL, _data()))
+    if source == "alias":
+        info["identifiers"] = {(DOMAIN, OTHER_SERIAL), (DOMAIN, EV_SERIAL)}
+    sub_id = None if source == "discovered" else "other"
+    sibling = _register(hass, entry, sub_id, info)
+    power = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, "other-inverter-power", config_entry=entry,
+        config_subentry_id=sub_id, device_id=sibling.id,
+    )
+    await hass.async_block_till_done()
+    dev_reg.async_config_entry_unloaded(entry.entry_id)
+    data = {SERIAL: _data(EV_SERIAL if source == "alias" else OTHER_SERIAL.lower())}
+    if source == "discovered":
+        data[OTHER_SERIAL] = {}
+    elif source == "legacy":
+        data = {}
+    assert async_migrate_charger_devices(hass, entry, data) == {}
+    await hass.async_block_till_done()
+    assert dev_reg.async_get(sibling.id) == sibling and not dev_reg.child_devices
+    assert ent_reg.async_get(power.entity_id) == power and not ent_reg.deleted_entities
+    hass.config_entries.async_remove_subentry.assert_not_called()
+
+
 async def test_legacy_charger_with_children_is_preserved_instead_of_becoming_a_grandchild(native_registry):
     hass, entries = native_registry
     entry = _entry("account", [_inverter(), _charger()])

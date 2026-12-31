@@ -11,6 +11,8 @@ USD.
 """
 from __future__ import annotations
 
+from homeassistant.generated import currencies
+
 # Symbol -> the ISO codes that share it, most common first. A single-entry list
 # is unambiguous and is used whatever Home Assistant is configured for.
 SYMBOL_TO_ISO: dict[str, list[str]] = {
@@ -39,23 +41,20 @@ SYMBOL_TO_ISO: dict[str, list[str]] = {
 }
 
 
-def normalize_currency_unit(value: str | None, fallback: str | None) -> str | None:
-    """Return an ISO 4217 code for a `moneyType`, or the fallback.
+def currency_candidates(value: object) -> list[str]:
+    """Return only currencies identified by the API code or symbol."""
+    normalized = value.strip() if isinstance(value, str) else ""
+    # Only active currencies are valid for today's income. Even "BAD" is
+    # a historic ISO code, but should not register a monetary unit today.
+    if normalized.isascii() and normalized.upper() in currencies.ACTIVE_CURRENCIES:
+        return [normalized.upper()]
+    return SYMBOL_TO_ISO.get(normalized, [])
 
-    A three-letter code is taken as-is. A symbol naming one currency resolves to
-    it. A symbol naming several resolves to the configured currency when that is
-    one of them, and otherwise to the most common. Anything unrecognised falls
-    back rather than guessing.
-    """
-    normalized = (value or "").strip()
 
-    # Already a 3-letter ISO code
-    if len(normalized) == 3 and normalized.isalpha():
-        return normalized.upper()
-
-    candidates = SYMBOL_TO_ISO.get(normalized)
+def normalize_currency_unit(value: object, fallback: str | None) -> str | None:
+    """Prefer the site's currency for ambiguous symbols, then the most common."""
+    candidates = currency_candidates(value)
     if not candidates:
-        # Missing or unknown - the configured currency is a better answer than a guess.
         return fallback
 
     configured = (fallback or "").strip().upper()

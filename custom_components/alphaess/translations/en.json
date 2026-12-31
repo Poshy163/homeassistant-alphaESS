@@ -371,6 +371,7 @@
               "read_only_profile": "Read-only profile. Manage timers in the AlphaESS app",
               "reserve_only_profile": "This profile allows reserve changes only",
               "draft_source_changed": "Schedule source changed. Discard the draft before editing",
+              "draft_periods_changed": "Schedule periods changed. Discard the draft before editing",
               "write_permission_denied": "AlphaESS denied schedule changes",
               "ready": "Periodic schedule available for editing",
               "legacy_ready": "Legacy schedule available without power settings",
@@ -422,6 +423,7 @@
             "state": {
               "starting": "Waiting for the first summary",
               "awaiting_summary": "Waiting for the new day's summary",
+              "currency_mismatch": "Income currency changed. Waiting for the original currency. Reload Alpha ESS if the change is intentional.",
               "summary_request_failed": "Summary request failed",
               "available": "Available",
               "cloud_unavailable": "Inverter cloud connection unavailable",

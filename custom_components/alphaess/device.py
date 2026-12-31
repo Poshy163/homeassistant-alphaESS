@@ -1,6 +1,7 @@
 """Device information and charger hierarchy migration for AlphaESS."""
 
 import logging
+from collections.abc import Iterable
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -21,6 +22,17 @@ from .const import (
 from .enums import AlphaESSNames
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def inverter_serials(entry: ConfigEntry | None, discovered: Iterable[str]) -> set[str]:
+    """Reserve all inverter identities, even during partial or staged discovery."""
+    reserved = {sn.upper() for sn in discovered}
+    if entry is not None:
+        for sub in entry.subentries.values():
+            key = CONF_SERIAL_NUMBER if sub.subentry_type == SUBENTRY_TYPE_INVERTER else CONF_PARENT_INVERTER
+            if sn := sub.data.get(key):
+                reserved.add(sn.upper())
+    return reserved
 
 
 def _known_charger_model(model: str | None) -> str | None:
@@ -121,8 +133,12 @@ def async_migrate_charger_devices(
         for ev_serial, values in chargers.items():
             data_serials[_add(ev_serial, serial, values.get(AlphaESSNames.evchargermodel))] = (serial, ev_serial)
 
+    reserved = inverter_serials(entry, data)
     for key, parent_serials in parents.items():
-        if len(parent_serials) != 1 or key in parent_serials:
+        if key.strip() in reserved:
+            _defer(key, "its serial identifies an inverter in this account")
+            continue
+        if len(parent_serials) != 1:
             _defer(key, f"it is associated with systems {', '.join(sorted(parent_serials))}")
             continue
         parent_serial = next(iter(parent_serials))
@@ -156,8 +172,10 @@ def async_migrate_charger_devices(
         device = matches[0] if matches else None
         is_child = isinstance(device, dr.ChildDeviceEntry)
         # Core would refuse these conversions, but only after the moves below.
-        if device is not None and device.id == parent.id:
-            _defer(key, f"its serial also identifies inverter {parent_serial}")
+        if device is not None and any(
+            domain == DOMAIN and identifier.upper() in reserved for domain, identifier in device.identifiers
+        ):
+            _defer(key, "its registered device also identifies an inverter")
             continue
         if is_child and device.parent_device_id != parent.id:
             _defer(key, f"it is already nested beneath a system other than {parent_serial}")

@@ -381,6 +381,8 @@ class AlphaESSBatteryButton(CoordinatorEntity, ButtonEntity):
         if serial_data is None:
             return False
         if self._ev_serial is not None:
+            if not self.coordinator.has_ev_charger(self._serial, self._ev_serial):
+                return False
             return self.coordinator.inverter_cloud_available(self._serial) and (
                 self._ev_serial in self.coordinator.extra_chargers.get(self._serial, {})
                 if self._extra else serial_data.get(AlphaESSNames.evchargersn) == self._ev_serial

@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, time, tzinfo
 from sys import float_info
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.util import dt as dt_util
@@ -19,11 +20,52 @@ RESET_AFTER = "_daily_reset_after"
 ENERGY_CYCLES = "_daily_energy_cycles"
 INCOME_RESET_AFTER = "_income_reset_after"
 INCOME_CYCLES = "_income_cycles"
+# A site can supply a currency and a lifetime total without ever supplying
+# today's income, so this cannot depend on a persisted daily reset cycle.
+INCOME_CURRENCIES = "_income_currencies"
 DAILY_READ_ISSUE = "Daily Energy Read Issue"
 SUMMARY_READ_ISSUE = "Summary Read Issue"
 SUMMARY_DAY = "Summary Request Date"
 LAST_DAILY_UPDATE = "Last Successful Daily Energy Update"
 LAST_SUMMARY_UPDATE = "Last Successful Summary Update"
+
+
+@callback
+def async_save_income(
+    hass: HomeAssistant, entry: ConfigEntry, samples: dict[str, tuple[str, float]],
+) -> None:
+    """Checkpoint the last accepted income in its existing, redacted cycle."""
+    cycles = entry.data.get(INCOME_CYCLES, {})
+    changed = {
+        serial: {**cycle, "amount": amount}
+        for serial, (day, amount) in samples.items()
+        if (cycle := cycles.get(serial)) and cycle["day"] == day and cycle.get("amount") != amount
+    }
+    if changed:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, INCOME_CYCLES: {**cycles, **changed}},
+        )
+
+
+@callback
+def async_setup_income(hass: HomeAssistant, entry: ConfigEntry | None) -> dict[str, tuple[str, float]]:
+    """Restore the previous samples without writing the config entry every poll."""
+    if entry is None:
+        return {}
+    samples = {
+        serial: (cycle["day"], cycle["amount"])
+        for serial, cycle in entry.data.get(INCOME_CYCLES, {}).items()
+        if "amount" in cycle
+    }
+
+    @callback
+    def save(_event=None) -> None:
+        async_save_income(hass, entry, samples)
+
+    # Home Assistant stops without explicitly unloading each config entry.
+    entry.async_on_unload(save)
+    entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, save))
+    return samples
 
 
 @callback

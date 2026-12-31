@@ -18,6 +18,7 @@ from custom_components.alphaess.diagnostics import async_get_config_entry_diagno
 from custom_components.alphaess.enums import AlphaESSNames
 from custom_components.alphaess.number import AlphaNumber
 from custom_components.alphaess.sensorlist import CHARGE_DISCHARGE_SWITCHES
+from custom_components.alphaess.services import _async_service_battery_discharge
 from custom_components.alphaess.switch import (
     ATTR_CONFIRMED_SCHEDULE_STORE,
     ATTR_LAST_CONFIRMED_STATE,
@@ -27,9 +28,258 @@ from custom_components.alphaess.switch import (
 from custom_components.alphaess.telemetry import inverter_binary_sensors
 
 from .test_button_number import _button_description, _number_description
-from .test_legacy_schedule_on_null import EMPTY_PERIODIC, _assert_no_schedule_posts
+from .test_legacy_schedule_on_null import EMPTY_PERIODIC, SECOND_SERIAL, _assert_no_schedule_posts
 from .test_legacy_schedule_on_null import system as system
-from .test_periodic_schedule import SERIAL, _api_error, _daily_schedule, _legacy_charge, _legacy_discharge, _seed
+from .test_periodic_schedule import (
+    SERIAL,
+    _api_error,
+    _daily_schedule,
+    _legacy_charge,
+    _legacy_discharge,
+    _period,
+    _seed,
+    _weekly_schedule,
+)
+
+
+@pytest.mark.parametrize("denied", [True, False], ids=["6017", "legacy_on_null"])
+async def test_service_retry_waits_for_published_legacy_pair(system, mock_api, denied):
+    """A rejected service must not target the backup stores on an immediate retry."""
+    mock_api.getTimeChargeBySn.return_value = _daily_schedule()
+    await system.async_refresh()
+    system.entry.pref_disable_polling = True
+    published = []
+    system.async_add_listener(lambda: published.append((
+        system.data[SERIAL][AlphaESSNames.PeriodicScheduleRead],
+        system.data[SERIAL].get("charge_timeChaf1"), system.can_stage_schedule(SERIAL),
+    )))
+    if denied:
+        mock_api.getTimeChargeBySn.side_effect = _api_error(6017)
+    else:
+        mock_api.getTimeChargeBySn.return_value = EMPTY_PERIODIC
+    state = "unreadable" if denied else "no_schedule_data"
+    call = SimpleNamespace(hass=system.hass, data={
+        "serial": SERIAL, "enabled": True, "dischargecutoffsoc": 25,
+        "dp1start": "18:00", "dp1end": "22:00", "dp2start": "00:00", "dp2end": "00:00",
+    })
+    for _ in range(2):
+        with pytest.raises(ScheduleConflictError, match="after the next poll"):
+            await _async_service_battery_discharge(call)
+        assert published[-1] == (state, None, False)
+    mock_api.getChargeConfigInfo.return_value = None
+    await system.async_refresh()
+    mock_api.getChargeConfigInfo.return_value = _legacy_charge(begin1="03:00")
+    with pytest.raises(ScheduleConflictError, match="after the next poll"):
+        await _async_service_battery_discharge(call)
+    _assert_no_schedule_posts(mock_api)
+    await system.async_refresh()
+    assert published[-1] == (state, "03:00", True)
+    await _async_service_battery_discharge(call)
+    mock_api.updateDisChargeConfigInfo.assert_awaited_once()
+    mock_api.updateChargeConfigInfo.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("beginTime", True), ("beginTime", "25:00"), ("endTime", "10:60"), ("endTime", "9:00"),
+    ("weeks", [0, 8]), ("weeks", [True]), ("weeks", ["1"]), ("weeks", "123"),
+])
+async def test_invalid_app_only_period_blocks_other_side_write(system, mock_api, key, value):
+    """Replacing discharge also sends charge periods that HA cannot edit."""
+    schedule = _weekly_schedule()
+    schedule["chargeTimeList"][2][key] = value
+    mock_api.getTimeChargeBySn.return_value = schedule
+    system.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
+    await system.async_refresh()
+    system.stage_schedule_change(SERIAL, discharge={"batUseCap": 35})
+    with pytest.raises(ScheduleWriteError, match="chargeTimeList period 3"):
+        await system.async_apply_schedule_draft(SERIAL)
+    _assert_no_schedule_posts(mock_api)
+
+
+async def test_app_clock_and_weekday_order_round_trip(system, mock_api):
+    schedule = _weekly_schedule()
+    period = schedule["chargeTimeList"][2]
+    period.update(beginTime="23:59", endTime="00:05", weeks=[7, 6])
+    mock_api.getTimeChargeBySn.return_value = schedule
+    system.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
+    await system.async_refresh()
+    await system.async_write_discharge_config(SERIAL, bat_use_cap=35)
+    assert mock_api.setTimeChargeBySn.await_args.kwargs["chargeTimeList"][2] == period
+
+
+@pytest.mark.parametrize("side", ["charge", "discharge"])
+@pytest.mark.parametrize("during", ["poll", "command", "rejection"])
+async def test_external_deletion_before_first_edit(system, mock_api, side, during):
+    """A fresh GET must not silently change the slot behind a visible HA number."""
+    periods = [
+        _period("01:00", "02:00", power=1000), _period("03:00", "04:00", power=2000),
+        _period("05:00", "06:00", power=3000),
+    ]
+    mock_api.getTimeChargeBySn.return_value = _daily_schedule(**{side: periods})
+    system.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
+    await system.async_refresh()
+    key = AlphaESSNames.ChargePower2 if side == "charge" else AlphaESSNames.DischargePower2
+    number = AlphaNumber(system, SERIAL, system.entry, _number_description(key))
+    number.async_write_ha_state = MagicMock()
+    number._handle_coordinator_update()
+    system.entry.pref_disable_polling = True
+    system.async_add_listener(number._handle_coordinator_update)
+    assert number.native_value == 2000
+    mock_api.getTimeChargeBySn.return_value = _daily_schedule(**{side: periods[1:]})
+
+    if during == "rejection":
+        call = SimpleNamespace(hass=system.hass, data={
+            "serial": SERIAL, "enabled": False, "dischargecutoffsoc": 25,
+            "dp1start": "00:00", "dp1end": "00:00", "dp2start": "00:00", "dp2end": "00:00",
+        })
+        with pytest.raises(ScheduleWriteError, match="would be empty"):
+            await _async_service_battery_discharge(call)
+        _assert_no_schedule_posts(mock_api)
+    else:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def pause(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return {"soc": 50}
+
+        if during == "poll":
+            mock_api.getLastPowerData.side_effect = pause
+            work = system.async_refresh()
+        else:
+            mock_api.setTimeChargeBySn.side_effect = pause
+            work = system.async_write_discharge_config(SERIAL, bat_use_cap=25)
+        task = asyncio.create_task(work)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert number.native_value == 2000
+            with pytest.raises(ScheduleConflictError, match="updated periods"):
+                await number.async_set_native_value(1500)
+            assert not system.has_schedule_draft(SERIAL)
+        finally:
+            release.set()
+            await task
+        if during == "command":
+            mock_api.getTimeChargeBySn.return_value = mock_api.setTimeChargeBySn.await_args.kwargs
+            mock_api.setTimeChargeBySn.side_effect = None
+
+    assert number.native_value == 3000
+    await number.async_set_native_value(1600)
+    await system.async_apply_schedule_draft(SERIAL)
+    sent = mock_api.setTimeChargeBySn.await_args.kwargs[f"{side}TimeList"]
+    assert [(p["beginTime"], p["chargePower"]) for p in sent] == [("03:00", 2000), ("05:00", 1600)]
+
+
+@pytest.mark.parametrize("during", ["poll", "command"])
+async def test_legacy_first_edit_waits_for_changed_view(system, mock_api, during):
+    """A sibling's power read or a discharge POST can delay publishing a changed charge window."""
+    mock_api.getESSList.return_value.append({"sysSn": SECOND_SERIAL, "minv": "SMILE5-INV"})
+    await system.async_refresh()
+    system.entry.pref_disable_polling = True
+    published = []
+    system.async_add_listener(lambda: published.append(system.data[SERIAL]["charge_timeChaf1"]))
+    mock_api.getChargeConfigInfo.return_value = _legacy_charge(begin1="03:00")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(serial=None, **kwargs):
+        if serial != SERIAL:
+            started.set()
+            await release.wait()
+        return {"soc": 50}
+
+    if during == "poll":
+        mock_api.getLastPowerData.side_effect = pause
+        work = system.async_refresh()
+    else:
+        mock_api.updateDisChargeConfigInfo.side_effect = pause
+        work = system.async_write_discharge_config(SERIAL, bat_use_cap=25)
+    task = asyncio.create_task(work)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert "03:00" not in published
+        with pytest.raises(ScheduleConflictError, match="updated periods"):
+            system.stage_schedule_change(SERIAL, charge={"timeChae1": "04:00"})
+        assert not system.has_schedule_draft(SERIAL)
+    finally:
+        release.set()
+        await task
+    assert published[-1] == "03:00"
+    system.stage_schedule_change(SERIAL, charge={"timeChae1": "04:00"})
+    await system.async_apply_schedule_draft(SERIAL)
+    assert mock_api.updateChargeConfigInfo.await_args.kwargs["timeChaf1"] == "03:00"
+
+
+@pytest.mark.parametrize("denied", [False, True], ids=["legacy_on_null", "6017"])
+async def test_discard_legacy_conflict_uses_fresh_read_immediately(system, mock_api, denied):
+    """A fresh edit can be applied without waiting for the next poll."""
+    if denied:
+        mock_api.getTimeChargeBySn.side_effect = _api_error(6017)
+    await system._async_update_data()
+    system.stage_schedule_change(SERIAL, charge={"timeChaf1": "02:00"})
+    mock_api.getChargeConfigInfo.return_value = _legacy_charge(begin1="03:00")
+    with pytest.raises(ScheduleConflictError, match="legacy charge schedule changed"):
+        await system.async_apply_schedule_draft(SERIAL)
+    _assert_no_schedule_posts(mock_api)
+    system.discard_schedule_draft(SERIAL)
+    assert system.data[SERIAL]["charge_timeChaf1"] == "03:00"
+    system.stage_schedule_change(SERIAL, charge={"batHighCap": 80})
+    await system.async_apply_schedule_draft(SERIAL)
+    assert mock_api.updateChargeConfigInfo.await_args.kwargs["timeChaf1"] == "03:00"
+
+
+@pytest.mark.parametrize("count", [2, 3])
+@pytest.mark.parametrize("side", ["charge", "discharge"])
+@pytest.mark.parametrize("during_apply", [False, True], ids=["immediate", "during_apply"])
+async def test_period_deletion_blocks_retargeting_pending_power(system, mock_api, count, side, during_apply):
+    """Never write a pending edit to a different period as the list compacts."""
+    periods = [
+        _period("01:00", "02:00", power=1000), _period("03:00", "04:00", power=2000),
+        _period("05:00", "06:00", power=3000),
+    ][:count]
+    mock_api.getTimeChargeBySn.return_value = _daily_schedule(**{side: periods})
+    system.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
+    await system._async_update_data()
+    prefix = "timeCha" if side == "charge" else "timeDis"
+    delete = {f"{prefix}f1": "00:00", f"{prefix}e1": "00:00"}
+
+    def edit_power(**_):
+        system.stage_schedule_change(SERIAL, **{side: {"chargePower2": 1500}})
+
+    if during_apply:
+        system.stage_schedule_change(SERIAL, **{side: delete})
+        mock_api.setTimeChargeBySn.side_effect = edit_power
+        await system.async_apply_schedule_draft(SERIAL)
+    else:
+        edit_power()
+        write = system.async_write_charge_config if side == "charge" else system.async_write_discharge_config
+        await write(SERIAL, times=delete)
+    sent = mock_api.setTimeChargeBySn.await_args.kwargs
+    assert sent[f"{side}TimeList"] == periods[1:]
+    mock_api.getTimeChargeBySn.return_value = sent
+    assert system.control_diagnostics(SERIAL)["schedule_status"] == "draft_periods_changed"
+    assert system.schedule_diagnostics(SERIAL)["draft"]["periods_changed"]
+    with pytest.raises(ScheduleConflictError, match="periods changed. Discard"):
+        await system.async_apply_schedule_draft(SERIAL)
+    mock_api.setTimeChargeBySn.assert_awaited_once()
+    system.discard_schedule_draft(SERIAL)
+    power_key = AlphaESSNames.ChargePower1 if side == "charge" else AlphaESSNames.DischargePower1
+    assert system.data[SERIAL][power_key] == 2000
+    assert not system.has_schedule_draft(SERIAL)
+
+
+async def test_deleting_second_period_keeps_pending_first_period_edit(system, mock_api):
+    mock_api.getTimeChargeBySn.return_value = _daily_schedule(
+        charge=[_period("01:00", "02:00"), _period("03:00", "04:00")]
+    )
+    system.set_periodic_enable_intent(SERIAL, grid_charge=1, ctr_dis=1)
+    await system._async_update_data()
+    system.stage_schedule_change(SERIAL, charge={"chargePower1": 1500})
+    await system.async_write_charge_config(SERIAL, times={"timeChaf2": "00:00", "timeChae2": "00:00"})
+    mock_api.getTimeChargeBySn.return_value = mock_api.setTimeChargeBySn.await_args.kwargs
+    await system.async_apply_schedule_draft(SERIAL)
+    assert mock_api.setTimeChargeBySn.await_args.kwargs["chargeTimeList"] == [
+        _period("01:00", "02:00", power=1500)
+    ]
 
 
 @pytest.mark.parametrize("periodic", [True, False], ids=["periodic", "legacy"])

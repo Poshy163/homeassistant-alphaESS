@@ -24,23 +24,16 @@ def parser() -> InverterDataParser:
 
 
 class TestDataProcessor:
-    def test_process_value_passthrough(self):
-        assert DataProcessor.process_value(5) == 5
-        assert DataProcessor.process_value(0) == 0
-        assert DataProcessor.process_value("x") == "x"
-        assert DataProcessor.process_value(False) is False
+    def test_metadata_preserves_values(self):
+        for value in (5, 0, "x", False):
+            assert DataProcessor.safe_get({"a": value}, "a") is value
 
-    def test_process_value_empty(self):
-        assert DataProcessor.process_value(None) is None
-        assert DataProcessor.process_value("") is None
-        assert DataProcessor.process_value("   ") is None
-        assert DataProcessor.process_value(None, default=7) == 7
-        assert DataProcessor.process_value("", default="d") == "d"
+    def test_metadata_ignores_empty_values(self):
+        for value in (None, "", "   "):
+            assert DataProcessor.safe_get({"a": value}, "a") is None
 
-    def test_safe_get(self):
-        assert DataProcessor.safe_get({"a": 1}, "a") == 1
-        assert DataProcessor.safe_get({"a": ""}, "a", "d") == "d"
-        assert DataProcessor.safe_get(None, "a", "d") == "d"
+    def test_missing_metadata(self):
+        assert DataProcessor.safe_get(None, "a") is None
         assert DataProcessor.safe_get({}, "missing") is None
 
 
@@ -131,12 +124,16 @@ class TestParseSummaryData:
         assert data[AlphaESSNames.TotalLoad] == 5
 
     def test_currency_fallback(self, parser):
-        data = parser.parse_summary_data({}, fallback_currency="EUR")
+        data = parser.parse_summary_data({"todayIncome": 0}, fallback_currency="EUR")
         assert data[AlphaESSNames.CurrencyCode] == "EUR"
 
     def test_currency_unknown(self, parser):
-        data = parser.parse_summary_data({})
+        data = parser.parse_summary_data({"eselfConsumption": 0})
         assert data[AlphaESSNames.CurrencyCode] == "Unknown"
+
+    def test_empty_summary_defers_currency(self, parser):
+        data = parser.parse_summary_data({}, fallback_currency="AUD")
+        assert data[AlphaESSNames.CurrencyCode] is data["Currency"] is None
 
     def test_a_symbol_is_reported_as_a_code(self, parser):
         """AlphaESS switched moneyType from "EUR" to "€"; the sensor is named

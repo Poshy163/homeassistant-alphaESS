@@ -14,7 +14,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.alphaess.const import CONF_INVERTER_MODEL, CONF_SERIAL_NUMBER, SUBENTRY_TYPE_INVERTER
 from custom_components.alphaess.coordinator import ScheduleWriteError
-from custom_components.alphaess.energy import async_load_time_zones
+from custom_components.alphaess.energy import INCOME_CURRENCIES, async_load_time_zones
 from custom_components.alphaess.enums import AlphaESSNames as N
 from custom_components.alphaess.snapshot import build_raw_snapshot
 
@@ -292,7 +292,12 @@ async def test_only_valid_readings_establish_connectivity_and_advance_counters(m
     mock_api.getLastPowerData.return_value = {"status": 2, "soc": 101, "pbat": float("nan")}
     invalid = (await coordinator._async_update_data())[SERIAL]
     assert not invalid[CLOUD] and invalid[STALE]
-    coordinator.hass.config_entries.async_update_entry.assert_not_called()
+    # The explicit currency is valid metadata. Neither counter has a reset.
+    update = coordinator.hass.config_entries.async_update_entry
+    updated = {**coordinator.entry.data, INCOME_CURRENCIES: {SERIAL: "USD"}}
+    update.assert_called_once_with(coordinator.entry, data=updated)
+    coordinator.entry.data = updated
+    update.reset_mock()
 
     mock_api.getLastPowerData.return_value = {"pgridDetail": {"pmeterL1": -90, "pmeterL2": True}}
     valid = (await coordinator._async_update_data())[SERIAL]
